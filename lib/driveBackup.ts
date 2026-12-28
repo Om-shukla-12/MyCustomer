@@ -19,12 +19,68 @@ import {
 
 const BACKUP_PREFIX = 'mycustomers-backup-';
 const BACKUP_SCHEMA_VERSION = 1;
+const DRIVE_TIMEOUT_MS = 20_000;
+const INSERT_BATCH_SIZE = 50;
 
-type BackupPayload = {
+const BACKUP_TABLE_KEYS = [
+  'settings',
+  'areas',
+  'relationshipTags',
+  'customers',
+  'additionalContacts',
+  'businessCategories',
+  'businessContacts',
+  'businessContactNumbers',
+  'todayVisits',
+  'licCustomers',
+  'licLedgerEntries',
+  'stockItems',
+  'products',
+  'productPayments',
+  'productFollowUps',
+] as const;
+
+type BackupTableKey = (typeof BACKUP_TABLE_KEYS)[number];
+
+type SettingRow = typeof settings.$inferSelect;
+type AreaRow = typeof areas.$inferSelect;
+type RelationshipTagRow = typeof relationshipTags.$inferSelect;
+type CustomerRow = typeof customers.$inferSelect;
+type AdditionalContactRow = typeof additionalContacts.$inferSelect;
+type BusinessCategoryRow = typeof businessCategories.$inferSelect;
+type BusinessContactRow = typeof businessContacts.$inferSelect;
+type BusinessContactNumberRow = typeof businessContactNumbers.$inferSelect;
+type TodayVisitRow = typeof todayVisits.$inferSelect;
+type LicCustomerRow = typeof licCustomers.$inferSelect;
+type LicLedgerEntryRow = typeof licLedgerEntries.$inferSelect;
+type StockItemRow = typeof stockItems.$inferSelect;
+type ProductRow = typeof products.$inferSelect;
+type ProductPaymentRow = typeof productPayments.$inferSelect;
+type ProductFollowUpRow = typeof productFollowUps.$inferSelect;
+
+export type BackupTables = {
+  settings: SettingRow[];
+  areas: AreaRow[];
+  relationshipTags: RelationshipTagRow[];
+  customers: CustomerRow[];
+  additionalContacts: AdditionalContactRow[];
+  businessCategories: BusinessCategoryRow[];
+  businessContacts: BusinessContactRow[];
+  businessContactNumbers: BusinessContactNumberRow[];
+  todayVisits: TodayVisitRow[];
+  licCustomers: LicCustomerRow[];
+  licLedgerEntries: LicLedgerEntryRow[];
+  stockItems: StockItemRow[];
+  products: ProductRow[];
+  productPayments: ProductPaymentRow[];
+  productFollowUps: ProductFollowUpRow[];
+};
+
+export type BackupPayload = {
   schemaVersion: number;
   createdAt: string;
   app: 'MyCustomers';
-  tables: Record<string, unknown[]>;
+  tables: Partial<BackupTables>;
 };
 
 type DriveFile = {
@@ -39,16 +95,70 @@ type DriveListResponse = {
 
 type DriveUploadResponse = DriveFile;
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function isGoogleDriveSettingKey(key: string): boolean {
+  return key.startsWith('googleDrive');
+}
+
+export function filterExcludedSettings(rows: SettingRow[]): SettingRow[] {
+  return rows.filter((row) => !isGoogleDriveSettingKey(row.key));
+}
+
+export function mergeSettingsPreservingGoogle(
+  backupSettings: SettingRow[],
+  localSettings: SettingRow[]
+): SettingRow[] {
+  const merged = new Map<string, SettingRow>();
+  for (const row of backupSettings) {
+    if (!isGoogleDriveSettingKey(row.key)) {
+      merged.set(row.key, row);
+    }
+  }
+  for (const row of localSettings) {
+    if (isGoogleDriveSettingKey(row.key)) {
+      merged.set(row.key, row);
+    }
+  }
+  return Array.from(merged.values());
+}
+
+export function validateBackupPayload(raw: unknown): BackupPayload {
+  if (!isPlainObject(raw)) {
+    throw new Error('Backup payload is not a valid object.');
+  }
+  if (raw.app !== 'MyCustomers' || raw.schemaVersion !== BACKUP_SCHEMA_VERSION) {
+    throw new Error('The latest backup is not compatible with this app version.');
+  }
+  if (!isPlainObject(raw.tables)) {
+    throw new Error('Backup payload is missing table data.');
+  }
+
+  const tablesObj = raw.tables;
+  for (const key of BACKUP_TABLE_KEYS) {
+    const tableValue = tablesObj[key];
+    if (tableValue === undefined) continue;
+    if (!Array.isArray(tableValue)) {
+      throw new Error(`Backup table "${key}" is malformed (expected array).`);
+    }
+    for (let i = 0; i < tableValue.length; i++) {
+      if (!isPlainObject(tableValue[i])) {
+        throw new Error(`Backup table "${key}" contains an invalid row at index ${i}.`);
+      }
+    }
+  }
+
+  return raw as BackupPayload;
+}
+
 function backupFileName(date = new Date()): string {
   return `${BACKUP_PREFIX}${date.toISOString().replace(/[:.]/g, '-')}.json`;
 }
 
-async function selectAll(table: any): Promise<unknown[]> {
-  return db.select().from(table);
-}
-
 export async function createBackupPayload(): Promise<BackupPayload> {
-  const allSettings = (await selectAll(settings)).filter((row: any) => !String(row.key).startsWith('googleDrive'));
+  const allSettings = filterExcludedSettings(await db.select().from(settings));
 
   return {
     schemaVersion: BACKUP_SCHEMA_VERSION,
@@ -56,22 +166,37 @@ export async function createBackupPayload(): Promise<BackupPayload> {
     app: 'MyCustomers',
     tables: {
       settings: allSettings,
-      areas: await selectAll(areas),
-      relationshipTags: await selectAll(relationshipTags),
-      customers: await selectAll(customers),
-      additionalContacts: await selectAll(additionalContacts),
-      businessCategories: await selectAll(businessCategories),
-      businessContacts: await selectAll(businessContacts),
-      businessContactNumbers: await selectAll(businessContactNumbers),
-      todayVisits: await selectAll(todayVisits),
-      licCustomers: await selectAll(licCustomers),
-      licLedgerEntries: await selectAll(licLedgerEntries),
-      stockItems: await selectAll(stockItems),
-      products: await selectAll(products),
-      productPayments: await selectAll(productPayments),
-      productFollowUps: await selectAll(productFollowUps),
+      areas: await db.select().from(areas),
+      relationshipTags: await db.select().from(relationshipTags),
+      customers: await db.select().from(customers),
+      additionalContacts: await db.select().from(additionalContacts),
+      businessCategories: await db.select().from(businessCategories),
+      businessContacts: await db.select().from(businessContacts),
+      businessContactNumbers: await db.select().from(businessContactNumbers),
+      todayVisits: await db.select().from(todayVisits),
+      licCustomers: await db.select().from(licCustomers),
+      licLedgerEntries: await db.select().from(licLedgerEntries),
+      stockItems: await db.select().from(stockItems),
+      products: await db.select().from(products),
+      productPayments: await db.select().from(productPayments),
+      productFollowUps: await db.select().from(productFollowUps),
     },
   };
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), DRIVE_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('Google Drive request timed out. Please check your connection and try again.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 async function requireOk(response: Response, fallback: string): Promise<Response> {
@@ -102,17 +227,20 @@ export async function uploadBackupToDrive(accessToken: string): Promise<DriveUpl
     '',
   ].join('\r\n');
 
-  const response = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,createdTime', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': `multipart/related; boundary=${boundary}`,
-    },
-    body,
-  });
+  const response = await fetchWithTimeout(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,createdTime',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body,
+    }
+  );
 
   await requireOk(response, 'Google Drive backup failed.');
-  return response.json();
+  return (await response.json()) as DriveUploadResponse;
 }
 
 export async function downloadLatestBackupFromDrive(accessToken: string): Promise<BackupPayload> {
@@ -123,7 +251,7 @@ export async function downloadLatestBackupFromDrive(accessToken: string): Promis
     fields: 'files(id,name,createdTime)',
     q: `name contains '${BACKUP_PREFIX}'`,
   });
-  const listResponse = await fetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
+  const listResponse = await fetchWithTimeout(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   await requireOk(listResponse, 'Could not find Google Drive backups.');
@@ -133,70 +261,77 @@ export async function downloadLatestBackupFromDrive(accessToken: string): Promis
     throw new Error('No Google Drive backup found for this app.');
   }
 
-  const mediaResponse = await fetch(`https://www.googleapis.com/drive/v3/files/${file.id}?alt=media`, {
+  const encodedId = encodeURIComponent(file.id);
+  const mediaResponse = await fetchWithTimeout(`https://www.googleapis.com/drive/v3/files/${encodedId}?alt=media`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   await requireOk(mediaResponse, 'Could not download the latest Google Drive backup.');
-  const payload = (await mediaResponse.json()) as BackupPayload;
-  if (payload.app !== 'MyCustomers' || payload.schemaVersion !== BACKUP_SCHEMA_VERSION || !payload.tables) {
-    throw new Error('The latest backup is not compatible with this app version.');
+  const rawPayload: unknown = await mediaResponse.json();
+  return validateBackupPayload(rawPayload);
+}
+
+const DELETE_ORDER = [
+  'product_follow_ups',
+  'product_payments',
+  'products',
+  'stock_items',
+  'lic_ledger_entries',
+  'lic_customers',
+  'today_visits',
+  'business_contact_numbers',
+  'business_contacts',
+  'business_categories',
+  'additional_contacts',
+  'customers',
+  'relationship_tags',
+  'areas',
+  'settings',
+] as const;
+
+function insertInBatches<TRow extends Record<string, unknown>>(
+  rows: readonly TRow[] | undefined,
+  insertBatch: (batch: TRow[]) => void
+): void {
+  if (!rows || rows.length === 0) return;
+  for (let i = 0; i < rows.length; i += INSERT_BATCH_SIZE) {
+    insertBatch(rows.slice(i, i + INSERT_BATCH_SIZE));
   }
-  return payload;
 }
 
-async function insertRows(table: any, rows: unknown[] | undefined): Promise<void> {
-  if (!rows?.length) return;
-  await db.insert(table).values(rows as any[]);
-}
-
-export async function restoreBackupPayload(payload: BackupPayload): Promise<void> {
-  const preservedGoogleSettings = (await selectAll(settings)).filter((row: any) => String(row.key).startsWith('googleDrive'));
+export async function restoreBackupPayload(payloadInput: BackupPayload): Promise<void> {
+  const payload = validateBackupPayload(payloadInput);
+  const localSettings = await db.select().from(settings);
   const tableRows = payload.tables;
+  const mergedSettings = mergeSettingsPreservingGoogle(tableRows.settings ?? [], localSettings);
 
-  sqliteDb.execSync('PRAGMA foreign_keys = OFF');
-  sqliteDb.execSync('BEGIN');
+  sqliteDb.execSync('PRAGMA foreign_keys = OFF;');
   try {
-    for (const tableName of [
-      'product_follow_ups',
-      'product_payments',
-      'products',
-      'stock_items',
-      'lic_ledger_entries',
-      'lic_customers',
-      'today_visits',
-      'business_contact_numbers',
-      'business_contacts',
-      'business_categories',
-      'additional_contacts',
-      'customers',
-      'relationship_tags',
-      'areas',
-      'settings',
-    ]) {
-      sqliteDb.execSync(`DELETE FROM ${tableName}`);
-    }
+    db.transaction((tx) => {
+      for (const tableName of DELETE_ORDER) {
+        sqliteDb.execSync(`DELETE FROM ${tableName}`);
+      }
 
-    await insertRows(settings, [...((tableRows.settings as unknown[] | undefined) ?? []), ...preservedGoogleSettings]);
-    await insertRows(areas, tableRows.areas);
-    await insertRows(relationshipTags, tableRows.relationshipTags);
-    await insertRows(customers, tableRows.customers);
-    await insertRows(additionalContacts, tableRows.additionalContacts);
-    await insertRows(businessCategories, tableRows.businessCategories);
-    await insertRows(businessContacts, tableRows.businessContacts);
-    await insertRows(businessContactNumbers, tableRows.businessContactNumbers);
-    await insertRows(todayVisits, tableRows.todayVisits);
-    await insertRows(licCustomers, tableRows.licCustomers);
-    await insertRows(licLedgerEntries, tableRows.licLedgerEntries);
-    await insertRows(stockItems, tableRows.stockItems);
-    await insertRows(products, tableRows.products);
-    await insertRows(productPayments, tableRows.productPayments);
-    await insertRows(productFollowUps, tableRows.productFollowUps);
-
-    sqliteDb.execSync('COMMIT');
-  } catch (error) {
-    sqliteDb.execSync('ROLLBACK');
-    throw error;
+      insertInBatches(mergedSettings, (batch) => tx.insert(settings).values(batch).run());
+      insertInBatches(tableRows.areas, (batch) => tx.insert(areas).values(batch).run());
+      insertInBatches(tableRows.relationshipTags, (batch) => tx.insert(relationshipTags).values(batch).run());
+      insertInBatches(tableRows.customers, (batch) => tx.insert(customers).values(batch).run());
+      insertInBatches(tableRows.additionalContacts, (batch) => tx.insert(additionalContacts).values(batch).run());
+      insertInBatches(tableRows.businessCategories, (batch) => tx.insert(businessCategories).values(batch).run());
+      insertInBatches(tableRows.businessContacts, (batch) => tx.insert(businessContacts).values(batch).run());
+      insertInBatches(tableRows.businessContactNumbers, (batch) =>
+        tx.insert(businessContactNumbers).values(batch).run()
+      );
+      insertInBatches(tableRows.todayVisits, (batch) => tx.insert(todayVisits).values(batch).run());
+      insertInBatches(tableRows.licCustomers, (batch) => tx.insert(licCustomers).values(batch).run());
+      insertInBatches(tableRows.licLedgerEntries, (batch) => tx.insert(licLedgerEntries).values(batch).run());
+      insertInBatches(tableRows.stockItems, (batch) => tx.insert(stockItems).values(batch).run());
+      insertInBatches(tableRows.products, (batch) => tx.insert(products).values(batch).run());
+      insertInBatches(tableRows.productPayments, (batch) => tx.insert(productPayments).values(batch).run());
+      insertInBatches(tableRows.productFollowUps, (batch) => tx.insert(productFollowUps).values(batch).run());
+    });
   } finally {
-    sqliteDb.execSync('PRAGMA foreign_keys = ON');
+    sqliteDb.execSync('PRAGMA foreign_keys = ON;');
   }
 }
+
+export type { BackupTableKey, SettingRow };

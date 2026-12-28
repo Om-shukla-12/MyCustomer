@@ -2,6 +2,7 @@ import { eq } from 'drizzle-orm';
 
 import { db } from '@/db/client';
 import { areas, businessCategories, businessContacts, customers } from '@/db/schema';
+import { normalizePhone } from '@/lib/phone';
 
 export type DuplicateItem = {
   id: number;
@@ -15,12 +16,16 @@ export type DuplicateGroup = {
   items: DuplicateItem[];
 };
 
-function groupByPhone(rows: { id: number; name: string; subtitle: string; createdAt: string; phone: string }[]): DuplicateGroup[] {
+export function groupRowsByCanonicalPhone(
+  rows: { id: number; name: string; subtitle: string; createdAt: string; phone: string }[]
+): DuplicateGroup[] {
   const groups = new Map<string, DuplicateItem[]>();
   for (const row of rows) {
-    const list = groups.get(row.phone) ?? [];
+    const key = normalizePhone(row.phone);
+    if (!key) continue;
+    const list = groups.get(key) ?? [];
     list.push({ id: row.id, name: row.name, subtitle: row.subtitle, createdAt: row.createdAt });
-    groups.set(row.phone, list);
+    groups.set(key, list);
   }
   return [...groups.entries()]
     .filter(([, items]) => items.length > 1)
@@ -41,7 +46,7 @@ export async function findDuplicateCustomers(): Promise<DuplicateGroup[]> {
     .innerJoin(areas, eq(customers.areaId, areas.id))
     .where(eq(customers.isDeleted, false));
 
-  return groupByPhone(rows);
+  return groupRowsByCanonicalPhone(rows);
 }
 
 export async function findDuplicateBusinessContacts(): Promise<DuplicateGroup[]> {
@@ -57,5 +62,5 @@ export async function findDuplicateBusinessContacts(): Promise<DuplicateGroup[]>
     .innerJoin(businessCategories, eq(businessContacts.categoryId, businessCategories.id))
     .where(eq(businessContacts.isDeleted, false));
 
-  return groupByPhone(rows);
+  return groupRowsByCanonicalPhone(rows);
 }

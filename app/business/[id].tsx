@@ -1,12 +1,23 @@
-import { useCallback, useState } from 'react';
-import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import { useCallback, useRef, useState } from 'react';
+import { RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
 import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 
 import Colors from '@/constants/Colors';
+import { spacing } from '@/constants/theme';
 import { useColorScheme } from '@/components/useColorScheme';
 import { CallButton } from '@/components/CallButton';
+import {
+  DetailHeader,
+  EmptyState,
+  ErrorBanner,
+  IconButton,
+  InfoRow,
+  LoadingState,
+  SectionCard,
+  useToast,
+} from '@/components/ui';
 import { useLanguage } from '@/contexts/LanguageContext';
+import { useConfirmDeleteWithUndo } from '@/hooks/useConfirmDeleteWithUndo';
 import {
   getBusinessContactById,
   restoreBusinessContact,
@@ -20,117 +31,221 @@ export default function BusinessContactDetailScreen() {
   const c = Colors[useColorScheme()];
   const { t } = useLanguage();
   const router = useRouter();
+  const { showToast } = useToast();
+  const { confirmDelete } = useConfirmDeleteWithUndo(showToast);
   const { id } = useLocalSearchParams<{ id: string }>();
   const contactId = Number(id);
+  const isValidId = Number.isInteger(contactId) && contactId > 0;
+
   const [contact, setContact] = useState<BusinessContactDetail | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const reqIdRef = useRef(0);
+
+  const loadData = useCallback(
+    async (isRefresh = false) => {
+      if (!isValidId) {
+        setContact(null);
+        setLoading(false);
+        setRefreshing(false);
+        return;
+      }
+      const reqId = ++reqIdRef.current;
+      if (isRefresh) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
+      setError(null);
+      try {
+        const detail = await getBusinessContactById(contactId);
+        if (reqId !== reqIdRef.current) return;
+        setContact(detail);
+      } catch (err) {
+        if (reqId !== reqIdRef.current) return;
+        console.warn('Failed to load business contact:', err);
+        setError(t('loadFailed'));
+      } finally {
+        if (reqId === reqIdRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [contactId, isValidId, t]
+  );
 
   useFocusEffect(
     useCallback(() => {
-      if (!Number.isNaN(contactId)) getBusinessContactById(contactId).then(setContact);
-    }, [contactId])
+      void loadData(false);
+      return () => {
+        reqIdRef.current += 1;
+      };
+    }, [loadData])
   );
 
-  const handleShare = () => {
-    if (contact) shareBusinessContact(contact, t);
+  const handleGoBack = () => {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/business');
+    }
+  };
+
+  const handleShare = async () => {
+    if (!contact) return;
+    try {
+      await shareBusinessContact(contact, t);
+    } catch (err) {
+      console.warn('Failed to share business contact:', err);
+      showToast({ message: t('actionFailed'), tone: 'danger' });
+    }
   };
 
   const handleDelete = () => {
     if (!contact) return;
-    Alert.alert(
-      t('deleteBusinessContactConfirmTitle'),
-      t('deleteBusinessContactConfirmMessage', { name: contact.name }),
-      [
-        { text: t('cancel'), style: 'cancel' },
-        {
-          text: t('delete'),
-          style: 'destructive',
-          onPress: async () => {
-            await softDeleteBusinessContact(contactId);
-            router.back();
-            setTimeout(() => {
-              Alert.alert(t('businessContactDeleted'), undefined, [
-                { text: t('undo'), onPress: () => restoreBusinessContact(contactId) },
-                { text: t('ok'), style: 'cancel' },
-              ]);
-            }, 300);
-          },
-        },
-      ]
-    );
+    confirmDelete({
+      title: t('deleteBusinessContactConfirmTitle'),
+      message: t('deleteBusinessContactConfirmMessage', { name: contact.name }),
+      confirmLabel: t('delete'),
+      cancelLabel: t('cancel'),
+      deletedMessage: t('businessContactDeleted'),
+      undoLabel: t('undo'),
+      okLabel: t('ok'),
+      onDelete: async () => {
+        await softDeleteBusinessContact(contactId);
+        setTimeout(() => handleGoBack(), 0);
+      },
+      onUndo: () => restoreBusinessContact(contactId),
+      onError: () => {
+        showToast({ message: t('actionFailed'), tone: 'danger' });
+      },
+    });
   };
 
+  if (loading && !contact) {
+    return (
+      <View style={[styles.container, { backgroundColor: c.bg }]}>
+        <Stack.Screen options={{ title: t('stackTitleBusinessDetail') }} />
+        <LoadingState message={t('loading')} />
+      </View>
+    );
+  }
+
+  if (error && !contact) {
+    return (
+      <View style={[styles.container, { backgroundColor: c.bg }]}>
+        <Stack.Screen options={{ title: t('stackTitleBusinessDetail') }} />
+        <View style={styles.centeredWrap}>
+          <ErrorBanner message={error} retryLabel={t('retry')} onRetry={() => void loadData(false)} />
+        </View>
+      </View>
+    );
+  }
+
   if (!contact) {
-    return <View style={[styles.container, { backgroundColor: c.background }]} />;
+    return (
+      <View style={[styles.container, { backgroundColor: c.bg }]}>
+        <Stack.Screen options={{ title: t('stackTitleBusinessDetail') }} />
+        <EmptyState
+          icon="business-outline"
+          title={t('noBusinessContactsFound')}
+          actionLabel={t('goToHomeScreen')}
+          onAction={handleGoBack}
+        />
+      </View>
+    );
   }
 
   return (
-    <ScrollView style={[styles.container, { backgroundColor: c.background }]}>
+    <ScrollView
+      style={[styles.container, { backgroundColor: c.bg }]}
+      contentContainerStyle={styles.scrollContent}
+      refreshControl={
+        <RefreshControl
+          refreshing={refreshing}
+          onRefresh={() => void loadData(true)}
+          tintColor={c.accent}
+          colors={[c.accent]}
+        />
+      }
+    >
       <Stack.Screen
         options={{
           title: contact.name,
           headerRight: () => (
             <View style={styles.headerActions}>
-              <Pressable accessibilityRole="button" accessibilityLabel={t('shareBusinessContactA11y')} onPress={handleShare}>
-                <Ionicons name="share-outline" size={22} color={c.text} />
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
+              <IconButton
+                icon="share-outline"
+                visualSize={36}
+                size={21}
+                accessibilityLabel={t('shareBusinessContactA11y')}
+                onPress={() => void handleShare()}
+              />
+              <IconButton
+                icon="create-outline"
+                visualSize={36}
+                size={21}
                 accessibilityLabel={t('editBusinessContactTitle')}
                 onPress={() => router.push({ pathname: '/business/form', params: { id: String(contactId) } })}
-              >
-                <Ionicons name="create-outline" size={22} color={c.text} />
-              </Pressable>
-              <Pressable accessibilityRole="button" accessibilityLabel={t('delete')} onPress={handleDelete}>
-                <Ionicons name="trash-outline" size={22} color={c.danger} />
-              </Pressable>
+              />
+              <IconButton
+                icon="trash-outline"
+                tone="danger"
+                visualSize={36}
+                size={21}
+                accessibilityLabel={t('delete')}
+                onPress={handleDelete}
+              />
             </View>
           ),
         }}
       />
 
-      <View style={styles.header}>
-        <View style={[styles.icon, { backgroundColor: c.accentBg }]}>
-          <Ionicons name="business-outline" size={26} color={c.accent} />
-        </View>
-        <Text style={[styles.name, { color: c.text }]}>{contact.name}</Text>
-        <View style={styles.metaRow}>
-          <Ionicons name="pricetag-outline" size={14} color={c.textSecondary} />
-          <Text style={[styles.meta, { color: c.textSecondary }]}>{contact.categoryName}</Text>
-        </View>
-      </View>
-
-      <View style={[styles.section, { borderTopColor: c.border }]}>
-        <View style={styles.primaryRow}>
-          <View>
-            <Text style={[styles.label, { color: c.textMuted }]}>{t('primary')}</Text>
-            <Text style={[styles.value, { color: c.text }]}>{formatPhoneDisplay(contact.primaryNumber)}</Text>
-          </View>
-          <CallButton phoneNumber={contact.primaryNumber} size="lg" accessibilityLabel={`${t('call')} ${contact.name}`} />
-        </View>
-      </View>
-
-      {contact.numbers.length > 0 ? (
-        <View style={[styles.section, { borderTopColor: c.border }]}>
-          <Text style={[styles.label, { color: c.textMuted }]}>{t('otherNumbers')}</Text>
-          {contact.numbers.map((n) => (
-            <View key={n.id} style={styles.extraRow}>
-              <View style={styles.extraLeft}>
-                <View style={[styles.tag, { backgroundColor: c.surface, borderColor: c.border }]}>
-                  <Text style={{ color: c.textSecondary, fontSize: 12, fontWeight: '500' }}>{n.label}</Text>
-                </View>
-                <Text style={[styles.value, { color: c.text }]}>{formatPhoneDisplay(n.phoneNumber)}</Text>
-              </View>
-              <CallButton phoneNumber={n.phoneNumber} accessibilityLabel={`${t('call')} ${n.label}`} />
-            </View>
-          ))}
-        </View>
+      {error ? (
+        <ErrorBanner message={error} retryLabel={t('retry')} onRetry={() => void loadData(false)} />
       ) : null}
 
+      <DetailHeader
+        title={contact.name}
+        icon="business-outline"
+        badgeLabel={contact.categoryName}
+        badgeTone="accent"
+        actions={
+          <CallButton
+            phoneNumber={contact.primaryNumber}
+            size="lg"
+            accessibilityLabel={`${t('call')} ${contact.name}`}
+          />
+        }
+      />
+
+      <SectionCard title={t('primary')}>
+        <InfoRow
+          label={t('primaryNumberField')}
+          value={formatPhoneDisplay(contact.primaryNumber)}
+          tabular
+          showDivider={contact.numbers.length > 0}
+        />
+        {contact.numbers.map((n, idx) => (
+          <InfoRow
+            key={n.id}
+            label={n.label}
+            value={formatPhoneDisplay(n.phoneNumber)}
+            tabular
+            showDivider={idx < contact.numbers.length - 1}
+            trailing={
+              <CallButton phoneNumber={n.phoneNumber} accessibilityLabel={`${t('call')} ${n.label}`} />
+            }
+          />
+        ))}
+      </SectionCard>
+
       {contact.notes ? (
-        <View style={[styles.section, { borderTopColor: c.border }]}>
-          <Text style={[styles.label, { color: c.textMuted }]}>{t('notes')}</Text>
-          <Text style={[styles.notes, { color: c.textSecondary }]}>{contact.notes}</Text>
-        </View>
+        <SectionCard title={t('notes')}>
+          <InfoRow label={t('notes')} value={contact.notes} stacked showDivider={false} />
+        </SectionCard>
       ) : null}
     </ScrollView>
   );
@@ -138,30 +253,19 @@ export default function BusinessContactDetailScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  headerActions: { flexDirection: 'row', gap: 16, marginRight: 4 },
-  header: { alignItems: 'center', paddingVertical: 20, gap: 4 },
-  icon: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 4,
+  centeredWrap: { padding: spacing.lg, maxWidth: 600, width: '100%', alignSelf: 'center' },
+  scrollContent: {
+    padding: spacing.lg,
+    paddingBottom: spacing['3xl'],
+    gap: spacing.lg,
+    maxWidth: 600,
+    width: '100%',
+    alignSelf: 'center',
   },
-  name: { fontSize: 18, fontWeight: '600' },
-  metaRow: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-  meta: { fontSize: 13 },
-  section: { paddingHorizontal: 16, paddingVertical: 14, borderTopWidth: StyleSheet.hairlineWidth },
-  primaryRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  label: { fontSize: 12, marginBottom: 6 },
-  value: { fontSize: 15, fontWeight: '500' },
-  extraRow: {
+  headerActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: 8,
+    gap: spacing.xs,
+    marginRight: spacing.xs,
   },
-  extraLeft: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  tag: { paddingVertical: 3, paddingHorizontal: 10, borderRadius: 999, borderWidth: 1 },
-  notes: { fontSize: 14, lineHeight: 20 },
 });

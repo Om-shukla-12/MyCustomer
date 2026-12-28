@@ -1,7 +1,8 @@
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 
 import Colors from '@/constants/Colors';
+import { hitTarget, makeHitSlop, radius, spacing, typography } from '@/constants/theme';
 import { useColorScheme } from '@/components/useColorScheme';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { callNumber, openWhatsApp } from '@/lib/phone';
@@ -11,6 +12,9 @@ type Props = {
   size?: 'sm' | 'lg';
   accessibilityLabel?: string;
 };
+
+const SM_VISUAL_SIZE = 38;
+const SM_HIT_SLOP = makeHitSlop(SM_VISUAL_SIZE, hitTarget);
 
 export function CallButton({ phoneNumber, size = 'sm', accessibilityLabel }: Props) {
   const c = Colors[useColorScheme()];
@@ -23,19 +27,37 @@ export function CallButton({ phoneNumber, size = 'sm', accessibilityLabel }: Pro
           onPress={() => openWhatsApp(phoneNumber)}
           accessibilityRole="button"
           accessibilityLabel={`${t('whatsapp')} ${phoneNumber}`}
-          style={[styles.lgButton, { backgroundColor: c.whatsappBg, borderColor: c.whatsapp }]}
+          android_ripple={Platform.OS === 'android' ? { color: c.whatsappBg, borderless: false } : undefined}
+          style={({ pressed }) => [
+            styles.lgButton,
+            {
+              backgroundColor: c.whatsappBg,
+              borderColor: c.whatsapp,
+              opacity: pressed ? 0.85 : 1,
+              transform: [{ scale: pressed ? 0.97 : 1 }],
+            },
+          ]}
         >
-          <Ionicons name="logo-whatsapp" size={16} color={c.whatsapp} />
+          <Ionicons name="logo-whatsapp" size={18} color={c.whatsapp} />
           <Text style={[styles.lgLabel, { color: c.whatsapp }]}>{t('whatsapp')}</Text>
         </Pressable>
         <Pressable
           onPress={() => callNumber(phoneNumber)}
           accessibilityRole="button"
           accessibilityLabel={accessibilityLabel ?? `${t('call')} ${phoneNumber}`}
-          style={[styles.lgButton, styles.lgButtonCall, { backgroundColor: c.accentBg, borderColor: c.accent }]}
+          android_ripple={Platform.OS === 'android' ? { color: 'rgba(255,255,255,0.22)', borderless: false } : undefined}
+          style={({ pressed }) => [
+            styles.lgButton,
+            {
+              backgroundColor: c.accent,
+              borderColor: c.accent,
+              opacity: pressed ? 0.9 : 1,
+              transform: [{ scale: pressed ? 0.97 : 1 }],
+            },
+          ]}
         >
-          <Ionicons name="call" size={19} color={c.accent} />
-          <Text style={[styles.lgLabel, styles.lgLabelCall, { color: c.accent }]}>{t('call')}</Text>
+          <Ionicons name="call" size={18} color={c.accentSolidText} />
+          <Text style={[styles.lgLabel, { color: c.accentSolidText }]}>{t('call')}</Text>
         </Pressable>
       </View>
     );
@@ -45,17 +67,43 @@ export function CallButton({ phoneNumber, size = 'sm', accessibilityLabel }: Pro
     <View style={styles.smGroup}>
       <Pressable
         onPress={() => openWhatsApp(phoneNumber)}
+        hitSlop={SM_HIT_SLOP}
         accessibilityRole="button"
         accessibilityLabel={`${t('whatsapp')} ${phoneNumber}`}
-        style={[styles.smButton, { backgroundColor: c.whatsappBg }]}
+        android_ripple={
+          Platform.OS === 'android'
+            ? { color: c.whatsapp, borderless: true, radius: hitTarget / 2 }
+            : undefined
+        }
+        style={({ pressed }) => [
+          styles.smButton,
+          {
+            backgroundColor: c.whatsappBg,
+            opacity: pressed ? 0.78 : 1,
+            transform: [{ scale: pressed ? 0.94 : 1 }],
+          },
+        ]}
       >
-        <Ionicons name="logo-whatsapp" size={15} color={c.whatsapp} />
+        <Ionicons name="logo-whatsapp" size={17} color={c.whatsapp} />
       </Pressable>
       <Pressable
         onPress={() => callNumber(phoneNumber)}
+        hitSlop={SM_HIT_SLOP}
         accessibilityRole="button"
         accessibilityLabel={accessibilityLabel ?? `${t('call')} ${phoneNumber}`}
-        style={[styles.smButton, styles.smButtonCall, { backgroundColor: c.accentBg }]}
+        android_ripple={
+          Platform.OS === 'android'
+            ? { color: c.accent, borderless: true, radius: hitTarget / 2 }
+            : undefined
+        }
+        style={({ pressed }) => [
+          styles.smButton,
+          {
+            backgroundColor: c.accentBg,
+            opacity: pressed ? 0.78 : 1,
+            transform: [{ scale: pressed ? 0.94 : 1 }],
+          },
+        ]}
       >
         <Ionicons name="call" size={18} color={c.accent} />
       </Pressable>
@@ -64,38 +112,37 @@ export function CallButton({ phoneNumber, size = 'sm', accessibilityLabel }: Pro
 }
 
 const styles = StyleSheet.create({
-  smGroup: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  smGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
   smButton: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
+    width: SM_VISUAL_SIZE,
+    height: SM_VISUAL_SIZE,
+    borderRadius: SM_VISUAL_SIZE / 2,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  smButtonCall: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+  lgGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm + 2,
   },
-  lgGroup: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   lgButton: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    paddingVertical: 8,
-    paddingHorizontal: 16,
-    borderRadius: 8,
+    justifyContent: 'center',
+    gap: spacing.sm,
+    minHeight: hitTarget,
+    paddingVertical: 10,
+    paddingHorizontal: spacing.lg,
+    borderRadius: radius.sm,
     borderWidth: 1,
-  },
-  lgButtonCall: {
-    paddingVertical: 9,
-    paddingHorizontal: 18,
+    overflow: 'hidden',
   },
   lgLabel: {
-    fontSize: 14,
+    ...typography.body,
     fontWeight: '600',
-  },
-  lgLabelCall: {
-    fontSize: 15,
   },
 });

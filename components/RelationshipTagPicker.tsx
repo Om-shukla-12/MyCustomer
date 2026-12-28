@@ -1,8 +1,8 @@
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, View } from 'react-native';
 
-import Colors from '@/constants/Colors';
-import { useColorScheme } from '@/components/useColorScheme';
+import { spacing } from '@/constants/theme';
 import { useLanguage } from '@/contexts/LanguageContext';
+import { Chip } from '@/components/ui/Chip';
 import { tagTranslationKey } from '@/lib/translations';
 
 type Props = {
@@ -12,7 +12,6 @@ type Props = {
 };
 
 export function RelationshipTagPicker({ tags, value, onChange }: Props) {
-  const c = Colors[useColorScheme()];
   const { t } = useLanguage();
 
   return (
@@ -22,21 +21,12 @@ export function RelationshipTagPicker({ tags, value, onChange }: Props) {
         const key = tagTranslationKey(tag.name);
         const label = key ? t(key) : tag.name;
         return (
-          <Pressable
+          <Chip
             key={tag.id}
+            label={label}
+            selected={selected}
             onPress={() => onChange(tag.name)}
-            style={[
-              styles.pill,
-              {
-                backgroundColor: selected ? c.accentBg : c.surface,
-                borderColor: selected ? c.accent : c.border,
-              },
-            ]}
-          >
-            <Text style={{ color: selected ? c.accent : c.textSecondary, fontSize: 13, fontWeight: '500' }}>
-              {label}
-            </Text>
-          </Pressable>
+          />
         );
       })}
     </View>
@@ -44,11 +34,9 @@ export function RelationshipTagPicker({ tags, value, onChange }: Props) {
 }
 
 const styles = StyleSheet.create({
-  wrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  pill: {
-    paddingVertical: 6,
-    paddingHorizontal: 12,
-    borderRadius: 999,
-    borderWidth: 1,
+  wrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
   },
 });

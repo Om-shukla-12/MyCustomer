@@ -1,7 +1,11 @@
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, View } from 'react-native';
 
 import Colors from '@/constants/Colors';
+import { spacing } from '@/constants/theme';
 import { useColorScheme } from '@/components/useColorScheme';
+import { ListRow } from '@/components/ui/ListRow';
+import { StatusBadge } from '@/components/ui/StatusBadge';
+import { formatINR } from '@/components/utils/formatCurrency';
 import type { ProductListItem } from '@/lib/salesQueries';
 
 type Props = {
@@ -12,44 +16,39 @@ type Props = {
 export function ProductRow({ item, onPress }: Props) {
   const c = Colors[useColorScheme()];
   const remaining = Math.max(item.salePrice - item.paid, 0);
-  const dueColor = remaining > 0 ? c.warning : c.whatsapp;
+  const settled = remaining <= 0;
+
+  const subtitle = [item.customerName, item.modelNumber, item.serialNumber]
+    .filter(Boolean)
+    .join(' · ');
 
   return (
-    <Pressable onPress={onPress} style={[styles.row, { borderBottomColor: c.border }]}>
-      <View style={styles.textCol}>
-        <Text style={[styles.name, { color: c.text }]} numberOfLines={1}>
-          {item.productName}
-        </Text>
-        <Text style={[styles.subtitle, { color: c.textMuted }]} numberOfLines={1}>
-          {item.customerName} · {item.modelNumber} · {item.serialNumber}
-        </Text>
-        <Text style={[styles.meta, { color: dueColor }]} numberOfLines={1}>
-          Paid ₹{item.paid} / ₹{item.salePrice}
-          {remaining > 0 ? ` · Remaining ₹${remaining}` : ' · Settled'}
-        </Text>
-      </View>
-      {item.nextFollowUpDate && remaining > 0 ? (
-        <View style={[styles.badge, { backgroundColor: c.accentBg, borderColor: c.accent }]}>
-          <Text style={{ color: c.accent, fontSize: 12, fontWeight: '600' }}>{item.nextFollowUpDate}</Text>
-        </View>
-      ) : null}
-    </Pressable>
+    <ListRow
+      title={item.productName}
+      subtitle={subtitle}
+      meta={`Paid ${formatINR(item.paid)} / ${formatINR(item.salePrice)}`}
+      metaTone={settled ? 'success' : 'muted'}
+      railColor={settled ? null : c.warning}
+      trailingValue={settled ? 'Settled' : formatINR(remaining)}
+      trailingMeta={settled ? undefined : 'Remaining'}
+      trailingTone={settled ? 'success' : 'warning'}
+      onPress={onPress}
+      accessibilityLabel={`${item.productName}, ${item.customerName}, ${settled ? 'Settled' : `Remaining ${formatINR(remaining)}`}`}
+      footer={
+        item.nextFollowUpDate && !settled ? (
+          <View style={styles.footer}>
+            <StatusBadge label={`Follow-up ${item.nextFollowUpDate}`} tone="accent" numeric />
+          </View>
+        ) : null
+      }
+    />
   );
 }
 
 const styles = StyleSheet.create({
-  row: {
+  footer: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-    paddingVertical: 14,
-    paddingHorizontal: 16,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    marginTop: spacing.xs,
   },
-  textCol: { flex: 1, gap: 4 },
-  name: { fontSize: 17, fontWeight: '600' },
-  subtitle: { fontSize: 13 },
-  meta: { fontSize: 13, fontWeight: '600' },
-  badge: { borderWidth: 1, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 5 },
 });

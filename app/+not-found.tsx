@@ -1,20 +1,27 @@
-import { Link, Stack } from 'expo-router';
-import { StyleSheet } from 'react-native';
+import { Stack, useRouter } from 'expo-router';
+import { StyleSheet, View } from 'react-native';
 
-import { Text, View } from '@/components/Themed';
+import { EmptyState } from '@/components/ui';
+import { useColorScheme } from '@/components/useColorScheme';
+import Colors from '@/constants/Colors';
 import { useLanguage } from '@/contexts/LanguageContext';
 
 export default function NotFoundScreen() {
+  const c = Colors[useColorScheme()];
   const { t } = useLanguage();
+  const router = useRouter();
+
   return (
     <>
-      <Stack.Screen options={{ title: 'Oops!' }} />
-      <View style={styles.container}>
-        <Text style={styles.title}>{t('screenNotFoundTitle')}</Text>
-
-        <Link href="/areas" style={styles.link}>
-          <Text style={styles.linkText}>{t('goToHomeScreen')}</Text>
-        </Link>
+      <Stack.Screen options={{ title: t('screenNotFoundTitle') }} />
+      <View style={[styles.container, { backgroundColor: c.bg }]}>
+        <EmptyState
+          icon="compass-outline"
+          title={t('screenNotFoundTitle')}
+          actionLabel={t('goToHomeScreen')}
+          actionIcon="home-outline"
+          onAction={() => router.replace('/areas')}
+        />
       </View>
     </>
   );
@@ -23,20 +30,5 @@ export default function NotFoundScreen() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 20,
-  },
-  title: {
-    fontSize: 20,
-    fontWeight: 'bold',
-  },
-  link: {
-    marginTop: 15,
-    paddingVertical: 15,
-  },
-  linkText: {
-    fontSize: 14,
-    color: '#2e78b7',
   },
 });

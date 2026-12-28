@@ -1,8 +1,12 @@
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, Text, View } from 'react-native';
 
 import Colors from '@/constants/Colors';
+import { spacing, tabularNums, typography } from '@/constants/theme';
 import { useColorScheme } from '@/components/useColorScheme';
 import { CallButton } from '@/components/CallButton';
+import { ListRow } from '@/components/ui/ListRow';
+import { StatusBadge } from '@/components/ui/StatusBadge';
+import { formatINR } from '@/components/utils/formatCurrency';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { getAreaDisplayName } from '@/lib/areaDisplay';
 import type { LicCustomerListItem } from '@/lib/licQueries';
@@ -17,7 +21,9 @@ export function LicCustomerRow({ item, onPress }: Props) {
   const c = Colors[useColorScheme()];
   const { t, lang } = useLanguage();
 
-  const areaLabel = item.areaName ? getAreaDisplayName({ name: item.areaName, nameGu: item.areaNameGu }, lang) : null;
+  const areaLabel = item.areaName
+    ? getAreaDisplayName({ name: item.areaName, nameGu: item.areaNameGu }, lang)
+    : null;
   const subtitleParts = [item.policyNo, areaLabel].filter(Boolean);
 
   const modeKey = item.mode ? licModeTranslationKey(item.mode) : null;
@@ -26,50 +32,75 @@ export function LicCustomerRow({ item, onPress }: Props) {
     item.installmentPremium != null && item.installmentsDue != null
       ? item.installmentPremium * item.installmentsDue
       : null;
-  const leadParts = [
-    modeLabel,
-    item.installmentsDue != null ? t('installmentsDueShort', { count: String(item.installmentsDue) }) : null,
-  ].filter(Boolean);
-  const totalDueColor = totalDue != null && totalDue > 10000 ? c.danger : totalDue != null && totalDue > 5000 ? c.warning : c.accent;
+
+  const isHighDue = totalDue != null && totalDue > 10000;
+  const isMediumDue = totalDue != null && !isHighDue && totalDue > 5000;
+
+  const railColor = isHighDue ? c.danger : isMediumDue ? c.warning : null;
+  const dueTone = isHighDue ? 'danger' : isMediumDue ? 'warning' : 'accent';
+  const dueColor = isHighDue ? c.danger : isMediumDue ? c.warning : c.accent;
+
+  const dueCountLabel =
+    item.installmentsDue != null
+      ? t('installmentsDueShort', { count: String(item.installmentsDue) })
+      : null;
+
+  const hasFooter = Boolean(modeLabel || dueCountLabel || totalDue != null);
 
   return (
-    <Pressable onPress={onPress} style={[styles.row, { borderBottomColor: c.border }]}>
-      <View style={styles.textCol}>
-        <Text style={[styles.name, { color: c.text }]} numberOfLines={1}>
-          {item.assuredName}
-        </Text>
-        <Text style={[styles.subtitle, { color: c.textMuted }]} numberOfLines={1}>
-          {subtitleParts.join(' · ')}
-        </Text>
-        {leadParts.length > 0 || totalDue != null ? (
-          <Text style={[styles.fup, { color: c.accent }]} numberOfLines={1}>
-            {leadParts.join(' · ')}
+    <ListRow
+      title={item.assuredName}
+      subtitle={subtitleParts.join(' · ')}
+      railColor={railColor}
+      onPress={onPress}
+      accessibilityLabel={`${item.assuredName}, ${subtitleParts.join(', ')}`}
+      trailing={
+        item.phoneNumber ? (
+          <CallButton
+            phoneNumber={item.phoneNumber}
+            accessibilityLabel={`${t('call')} ${item.assuredName}`}
+          />
+        ) : undefined
+      }
+      footer={
+        hasFooter ? (
+          <View style={styles.footer}>
+            <View style={styles.footerLeft}>
+              {modeLabel ? <StatusBadge label={modeLabel} tone="neutral" /> : null}
+              {dueCountLabel ? (
+                <StatusBadge label={dueCountLabel} tone={dueTone} numeric />
+              ) : null}
+            </View>
             {totalDue != null ? (
-              <Text style={{ color: totalDueColor }}>
-                {leadParts.length > 0 ? ' · ' : ''}₹{totalDue}
+              <Text style={[styles.dueValue, tabularNums, { color: dueColor }]} numberOfLines={1}>
+                {formatINR(totalDue)}
               </Text>
             ) : null}
-          </Text>
-        ) : null}
-      </View>
-      {item.phoneNumber ? (
-        <CallButton phoneNumber={item.phoneNumber} accessibilityLabel={`${t('call')} ${item.assuredName}`} />
-      ) : null}
-    </Pressable>
+          </View>
+        ) : null
+      }
+    />
   );
 }
 
 const styles = StyleSheet.create({
-  row: {
+  footer: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingVertical: 14,
-    paddingHorizontal: 16,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: spacing.sm,
+    marginTop: spacing.xs,
   },
-  textCol: { flexShrink: 1, gap: 4 },
-  name: { fontSize: 18, fontWeight: '600' },
-  subtitle: { fontSize: 14 },
-  fup: { fontSize: 14, fontWeight: '600' },
+  footerLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: spacing.xs + 2,
+    flexShrink: 1,
+  },
+  dueValue: {
+    ...typography.body,
+    fontWeight: '700',
+    flexShrink: 0,
+  },
 });

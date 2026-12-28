@@ -1,8 +1,16 @@
-import { and, eq, like, ne, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, ne, or, sql, type SQL } from 'drizzle-orm';
 
 import { db } from '@/db/client';
 import { businessCategories, businessContactNumbers, businessContacts } from '@/db/schema';
+import { likeContains } from '@/lib/core/search';
 import { normalizePhone } from '@/lib/phone';
+
+function phoneMatchCandidates(normalized: string): string[] {
+  if (normalized.length === 10) {
+    return [normalized, `0${normalized}`, `91${normalized}`, `0091${normalized}`];
+  }
+  return [normalized];
+}
 
 export async function getLastBusinessUpdateTimestamp(): Promise<string | null> {
   const rows = await db.select({ max: sql<string | null>`max(${businessContacts.updatedAt})` }).from(businessContacts);
@@ -70,20 +78,18 @@ export async function getBusinessCategories(): Promise<BusinessCategory[]> {
 }
 
 export async function getBusinessContacts(query?: string, categoryId?: number): Promise<BusinessContactListItem[]> {
-  const conditions = [eq(businessContacts.isDeleted, false)];
+  const conditions: SQL[] = [eq(businessContacts.isDeleted, false)];
   if (categoryId) conditions.push(eq(businessContacts.categoryId, categoryId));
 
   const q = query?.trim();
   if (q) {
-    const pattern = `%${q}%`;
-    const digitsPattern = `%${normalizePhone(q)}%`;
-    conditions.push(
-      or(
-        like(businessContacts.name, pattern),
-        like(businessContacts.primaryNumber, digitsPattern),
-        like(businessCategories.name, pattern)
-      )!
-    );
+    const clauses: SQL[] = [likeContains(businessContacts.name, q), likeContains(businessCategories.name, q)];
+    const digits = normalizePhone(q);
+    if (digits.length > 0) {
+      clauses.push(likeContains(businessContacts.primaryNumber, digits));
+    }
+    const searchCondition = or(...clauses);
+    if (searchCondition) conditions.push(searchCondition);
   }
 
   return db
@@ -139,11 +145,12 @@ export async function findDuplicateBusinessContactByPhone(
     .from(businessContacts)
     .where(
       and(
-        eq(businessContacts.primaryNumber, normalized),
+        inArray(businessContacts.primaryNumber, phoneMatchCandidates(normalized)),
         eq(businessContacts.isDeleted, false),
         excludeId ? ne(businessContacts.id, excludeId) : undefined
       )
-    );
+    )
+    .limit(1);
   return rows[0] ?? null;
 }
 
@@ -151,49 +158,57 @@ export async function saveBusinessContact(input: BusinessContactFormInput): Prom
   const categoryId = await findOrCreateCategory(input.categoryName);
   const normalizedPrimary = normalizePhone(input.primaryNumber);
   const now = new Date().toISOString();
-
-  let contactId: number;
-
-  if (input.id) {
-    await db
-      .update(businessContacts)
-      .set({
-        name: input.name.trim(),
-        categoryId,
-        primaryNumber: normalizedPrimary,
-        notes: input.notes?.trim() || null,
-        updatedAt: now,
-      })
-      .where(eq(businessContacts.id, input.id));
-    contactId = input.id;
-    await db.delete(businessContactNumbers).where(eq(businessContactNumbers.businessContactId, contactId));
-  } else {
-    const [inserted] = await db
-      .insert(businessContacts)
-      .values({
-        name: input.name.trim(),
-        categoryId,
-        primaryNumber: normalizedPrimary,
-        notes: input.notes?.trim() || null,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning({ id: businessContacts.id });
-    contactId = inserted.id;
-  }
-
   const validNumbers = input.numbers.filter((n) => n.phoneNumber.trim() && n.label.trim());
-  if (validNumbers.length > 0) {
-    await db.insert(businessContactNumbers).values(
-      validNumbers.map((n) => ({
-        businessContactId: contactId,
-        phoneNumber: normalizePhone(n.phoneNumber),
-        label: n.label.trim(),
-      }))
-    );
-  }
 
-  return contactId;
+  return db.transaction((tx) => {
+    let contactId: number;
+
+    if (input.id) {
+      tx.update(businessContacts)
+        .set({
+          name: input.name.trim(),
+          categoryId,
+          primaryNumber: normalizedPrimary,
+          notes: input.notes?.trim() || null,
+          updatedAt: now,
+        })
+        .where(eq(businessContacts.id, input.id))
+        .run();
+      contactId = input.id;
+      tx.delete(businessContactNumbers).where(eq(businessContactNumbers.businessContactId, contactId)).run();
+    } else {
+      const inserted = tx
+        .insert(businessContacts)
+        .values({
+          name: input.name.trim(),
+          categoryId,
+          primaryNumber: normalizedPrimary,
+          notes: input.notes?.trim() || null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning({ id: businessContacts.id })
+        .get();
+      if (!inserted) {
+        throw new Error('Failed to create business contact record.');
+      }
+      contactId = inserted.id;
+    }
+
+    if (validNumbers.length > 0) {
+      tx.insert(businessContactNumbers)
+        .values(
+          validNumbers.map((n) => ({
+            businessContactId: contactId,
+            phoneNumber: normalizePhone(n.phoneNumber),
+            label: n.label.trim(),
+          }))
+        )
+        .run();
+    }
+
+    return contactId;
+  });
 }
 
 export async function softDeleteBusinessContact(id: number): Promise<void> {
@@ -279,12 +294,21 @@ export async function importBusinessContactRow(
 }
 
 export async function deleteBusinessCategory(id: number): Promise<void> {
-  const rows = await db
-    .select({ count: sql<number>`count(*)` })
-    .from(businessContacts)
-    .where(and(eq(businessContacts.categoryId, id), eq(businessContacts.isDeleted, false)));
-  if ((rows[0]?.count ?? 0) > 0) {
-    throw new Error('in_use');
-  }
-  await db.delete(businessCategories).where(eq(businessCategories.id, id));
+  db.transaction((tx) => {
+    const activeRow = tx
+      .select({ count: sql<number>`count(*)` })
+      .from(businessContacts)
+      .where(and(eq(businessContacts.categoryId, id), eq(businessContacts.isDeleted, false)))
+      .get();
+    if ((activeRow?.count ?? 0) > 0) {
+      throw new Error('in_use');
+    }
+
+    // Purge soft-deleted contacts referencing this category so FK checks pass cleanly.
+    tx.delete(businessContacts)
+      .where(and(eq(businessContacts.categoryId, id), eq(businessContacts.isDeleted, true)))
+      .run();
+
+    tx.delete(businessCategories).where(eq(businessCategories.id, id)).run();
+  });
 }

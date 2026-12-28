@@ -1,20 +1,39 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Switch,
+  Text,
+  View,
+} from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Stack, useFocusEffect, useRouter } from 'expo-router';
-import { ActivityIndicator, Alert, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
-import { File, Paths } from 'expo-file-system';
-import * as Sharing from 'expo-sharing';
-import * as Updates from 'expo-updates';
-import Constants from 'expo-constants';
 import * as AuthSession from 'expo-auth-session';
+import Constants from 'expo-constants';
+import * as Updates from 'expo-updates';
 import * as WebBrowser from 'expo-web-browser';
 
-import Colors from '@/constants/Colors';
+import {
+  Button,
+  ErrorBanner,
+  InfoRow,
+  LoadingState,
+  SectionCard,
+  SegmentedControl,
+  TextField,
+  useOptionalToast,
+} from '@/components/ui';
 import { useColorScheme } from '@/components/useColorScheme';
-import { OptionRow } from '@/components/OptionRow';
+import Colors from '@/constants/Colors';
+import { spacing, typography } from '@/constants/theme';
+import { useBusinessName } from '@/contexts/BusinessNameContext';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { useThemeMode } from '@/contexts/ThemeContext';
-import { useBusinessName } from '@/contexts/BusinessNameContext';
+import { useAsyncQuery } from '@/hooks/useAsyncQuery';
 import { businessContactsToCsv } from '@/lib/businessCsv';
 import {
   clearAllBusinessContacts,
@@ -23,29 +42,165 @@ import {
   getLastBusinessUpdateTimestamp,
 } from '@/lib/businessQueries';
 import { USE_DEVICE_CONTACTS_KEY, ensureContactsPermission } from '@/lib/contactsSync';
+import { exportAndShareCsv } from '@/lib/core/shareCsv';
 import { customersToCsv } from '@/lib/csv';
 import { formatDateTimeDisplay } from '@/lib/date';
-import { downloadLatestBackupFromDrive, restoreBackupPayload, uploadBackupToDrive } from '@/lib/driveBackup';
-import { clearAllLicCustomers, getActiveLicCustomerCount } from '@/lib/licQueries';
-import { clearAllCustomers, getActiveCustomerCount, getAllCustomersForExport, getLastCustomerUpdateTimestamp } from '@/lib/queries';
+import {
+  downloadLatestBackupFromDrive,
+  restoreBackupPayload,
+  uploadBackupToDrive,
+} from '@/lib/driveBackup';
+import { licCustomersToCsv } from '@/lib/licCsv';
+import {
+  clearAllLicCustomers,
+  getActiveLicCustomerCount,
+  getAllLicCustomersForExport,
+} from '@/lib/licQueries';
+import {
+  clearAllCustomers,
+  getActiveCustomerCount,
+  getAllCustomersForExport,
+  getLastCustomerUpdateTimestamp,
+} from '@/lib/queries';
+import { getActiveProductCount, getActiveStockCount } from '@/lib/salesQueries';
 import { getSetting, setSetting } from '@/lib/settings';
+import {
+  EVENING_HOUR_OPTIONS,
+  formatEveningHour,
+  formatEveningHourShort,
+  normalizeAutoBackupHour,
+  type EveningBackupHour,
+} from '@/lib/core/autoBackupSchedule';
+import { getAutoBackupConfig, setAutoBackupEnabled, setAutoBackupHour } from '@/services/autoBackup';
+import {
+  DRIVE_SCOPES,
+  GOOGLE_DISCOVERY,
+  disconnectGoogleDrive,
+  exchangeGoogleAuthCode,
+  fetchGoogleUserEmail,
+  getGoogleDriveAccessToken,
+  getGoogleDriveConfigStatus,
+  getGoogleDriveMetadata,
+  saveGoogleDriveToken,
+  setLastGoogleDriveBackupAt,
+} from '@/services/googleDriveAuth';
 
 WebBrowser.maybeCompleteAuthSession();
 
-const GOOGLE_DISCOVERY = {
-  authorizationEndpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
-  tokenEndpoint: 'https://oauth2.googleapis.com/token',
-  userInfoEndpoint: 'https://openidconnect.googleapis.com/v1/userinfo',
+type SettingsOverview = {
+  useDeviceContacts: boolean;
+  lastDataUpdate: string | null;
+  lastCustomerExport: string | null;
+  lastBusinessExport: string | null;
+  lastLicExport: string | null;
+  counts: {
+    customers: number;
+    business: number;
+    lic: number;
+    products: number;
+    stock: number;
+  };
+  drive: {
+    email: string | null;
+    connectedAt: string | null;
+    lastBackupAt: string | null;
+  };
+  autoBackup: {
+    enabled: boolean;
+    hour: EveningBackupHour;
+  };
 };
 
-const DRIVE_SCOPES = ['openid', 'profile', 'email', 'https://www.googleapis.com/auth/drive.appdata'];
+const INITIAL_OVERVIEW: SettingsOverview = {
+  useDeviceContacts: false,
+  lastDataUpdate: null,
+  lastCustomerExport: null,
+  lastBusinessExport: null,
+  lastLicExport: null,
+  counts: {
+    customers: 0,
+    business: 0,
+    lic: 0,
+    products: 0,
+    stock: 0,
+  },
+  drive: {
+    email: null,
+    connectedAt: null,
+    lastBackupAt: null,
+  },
+  autoBackup: {
+    enabled: false,
+    hour: 19,
+  },
+};
 
-function getGoogleDriveClientId(): string {
-  const config = (Constants.expoConfig?.extra?.googleDriveOAuth ?? {}) as Record<string, string | undefined>;
-  if (Platform.OS === 'web') return config.webClientId || config.clientId || '';
-  if (Platform.OS === 'android') return config.androidClientId || config.clientId || '';
-  if (Platform.OS === 'ios') return config.iosClientId || config.clientId || '';
-  return config.clientId || '';
+const LAST_CUSTOMER_EXPORT_KEY = 'lastCustomerExportAt';
+const LAST_BUSINESS_EXPORT_KEY = 'lastBusinessExportAt';
+const LAST_LIC_EXPORT_KEY = 'lastLicExportAt';
+
+function SettingsRowButton({
+  icon,
+  label,
+  onPress,
+  disabled = false,
+  busy = false,
+  danger = false,
+  chevron = false,
+  showDivider = true,
+}: {
+  icon: keyof typeof Ionicons.glyphMap;
+  label: string;
+  onPress: () => void;
+  disabled?: boolean;
+  busy?: boolean;
+  danger?: boolean;
+  chevron?: boolean;
+  showDivider?: boolean;
+}) {
+  const c = Colors[useColorScheme()];
+  const fg = danger ? c.danger : c.text;
+
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={disabled || busy}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled: disabled || busy, busy }}
+      android_ripple={
+        Platform.OS === 'android'
+          ? { color: danger ? c.dangerBg : c.surfaceAlt }
+          : undefined
+      }
+      style={({ pressed }) => [
+        styles.actionRow,
+        {
+          borderBottomColor: c.border,
+          borderBottomWidth: showDivider ? StyleSheet.hairlineWidth : 0,
+          opacity: disabled ? 0.5 : 1,
+          backgroundColor:
+            pressed && Platform.OS !== 'android'
+              ? danger
+                ? c.dangerBg
+                : c.surfaceAlt
+              : 'transparent',
+        },
+      ]}
+    >
+      <View style={styles.actionRowGroup}>
+        {busy ? (
+          <ActivityIndicator size="small" color={danger ? c.danger : c.accent} />
+        ) : (
+          <Ionicons name={icon} size={18} color={fg} />
+        )}
+        <Text style={[styles.actionLabel, { color: fg }]} numberOfLines={2}>
+          {label}
+        </Text>
+      </View>
+      {chevron ? <Ionicons name="chevron-forward" size={18} color={c.textMuted} /> : null}
+    </Pressable>
+  );
 }
 
 export default function SettingsScreen() {
@@ -54,23 +209,43 @@ export default function SettingsScreen() {
   const { scheme, setScheme } = useThemeMode();
   const { businessName, setBusinessName } = useBusinessName();
   const router = useRouter();
+  const toast = useOptionalToast();
+
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [businessNameInput, setBusinessNameInput] = useState(businessName);
   const [nameJustSaved, setNameJustSaved] = useState(false);
+  const [exportingDomain, setExportingDomain] = useState<
+    'customers' | 'business' | 'lic' | null
+  >(null);
+  const [clearingDomain, setClearingDomain] = useState<
+    'customers' | 'business' | 'lic' | null
+  >(null);
+  const [driveBusyMode, setDriveBusyMode] = useState<
+    'auth' | 'backup' | 'restore' | 'disconnect' | null
+  >(null);
+
+  const nameSavedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handledAuthCodeRef = useRef<string | null>(null);
+  const isFirstFocusRef = useRef(true);
   const businessNameDirty = businessNameInput.trim() !== businessName;
-  const [lastDataUpdate, setLastDataUpdate] = useState<string | null>(null);
-  const [lastCustomerExport, setLastCustomerExport] = useState<string | null>(null);
-  const [lastBusinessExport, setLastBusinessExport] = useState<string | null>(null);
-  const [useDeviceContacts, setUseDeviceContacts] = useState(false);
-  const [driveBusy, setDriveBusy] = useState(false);
-  const [driveEmail, setDriveEmail] = useState<string | null>(null);
-  const [lastDriveBackup, setLastDriveBackup] = useState<string | null>(null);
-  const googleClientId = getGoogleDriveClientId();
-  const redirectUri = AuthSession.makeRedirectUri({ scheme: 'mycustomers', path: 'google-drive-auth' });
+
+  const notify = useCallback(
+    (title: string, message: string, tone: 'default' | 'success' | 'danger' = 'default') => {
+      if (toast) {
+        toast.showToast({ message, tone });
+      } else {
+        Alert.alert(title, message);
+      }
+    },
+    [toast]
+  );
+
+  const driveConfig = useMemo(() => getGoogleDriveConfigStatus(), []);
+
   const [authRequest, authResponse, promptGoogleAuth] = AuthSession.useAuthRequest(
     {
-      clientId: googleClientId || 'missing-google-client-id',
-      redirectUri,
+      clientId: driveConfig.clientId ?? 'missing-google-client-id',
+      redirectUri: driveConfig.redirectUri,
       responseType: AuthSession.ResponseType.Code,
       scopes: DRIVE_SCOPES,
       usePKCE: true,
@@ -80,520 +255,836 @@ export default function SettingsScreen() {
     GOOGLE_DISCOVERY
   );
 
+  const loadOverview = useCallback(async (): Promise<SettingsOverview> => {
+    const [
+      deviceContactsVal,
+      customerTs,
+      businessTs,
+      lastCustomerExport,
+      lastBusinessExport,
+      lastLicExport,
+      customersCount,
+      businessCount,
+      licCount,
+      productsCount,
+      stockCount,
+      driveMeta,
+      autoBackupCfg,
+    ] = await Promise.all([
+      getSetting(USE_DEVICE_CONTACTS_KEY),
+      getLastCustomerUpdateTimestamp(),
+      getLastBusinessUpdateTimestamp(),
+      getSetting(LAST_CUSTOMER_EXPORT_KEY),
+      getSetting(LAST_BUSINESS_EXPORT_KEY),
+      getSetting(LAST_LIC_EXPORT_KEY),
+      getActiveCustomerCount(),
+      getActiveBusinessContactCount(),
+      getActiveLicCustomerCount(),
+      getActiveProductCount(),
+      getActiveStockCount(),
+      getGoogleDriveMetadata(),
+      getAutoBackupConfig(),
+    ]);
+
+    const latest =
+      [customerTs, businessTs]
+        .filter((v): v is string => Boolean(v))
+        .sort()
+        .at(-1) ?? null;
+
+    return {
+      useDeviceContacts: deviceContactsVal === 'true',
+      lastDataUpdate: latest,
+      lastCustomerExport: lastCustomerExport || null,
+      lastBusinessExport: lastBusinessExport || null,
+      lastLicExport: lastLicExport || null,
+      counts: {
+        customers: customersCount,
+        business: businessCount,
+        lic: licCount,
+        products: productsCount,
+        stock: stockCount,
+      },
+      drive: driveMeta,
+      autoBackup: {
+        enabled: autoBackupCfg.enabled,
+        hour: autoBackupCfg.hour,
+      },
+    };
+  }, []);
+
+  const {
+    data: overview,
+    loading: overviewLoading,
+    error: overviewError,
+    reload: reloadOverview,
+  } = useAsyncQuery<SettingsOverview>(loadOverview, [], {
+    initialData: INITIAL_OVERVIEW,
+  });
+
   useEffect(() => {
     setBusinessNameInput(businessName);
   }, [businessName]);
 
   useEffect(() => {
-    getSetting(USE_DEVICE_CONTACTS_KEY).then((v) => setUseDeviceContacts(v === 'true'));
+    return () => {
+      if (nameSavedTimerRef.current) {
+        clearTimeout(nameSavedTimerRef.current);
+        nameSavedTimerRef.current = null;
+      }
+    };
   }, []);
 
-  const refetchDriveState = useCallback(() => {
-    getSetting('googleDriveEmail').then((value) => setDriveEmail(value || null));
-    getSetting('lastGoogleDriveBackupAt').then((value) => setLastDriveBackup(value || null));
-  }, []);
+  useFocusEffect(
+    useCallback(() => {
+      if (isFirstFocusRef.current) {
+        isFirstFocusRef.current = false;
+        return;
+      }
+      void reloadOverview();
+    }, [reloadOverview])
+  );
 
   useEffect(() => {
-    refetchDriveState();
-  }, [refetchDriveState]);
+    if (!authResponse) return;
 
-  useEffect(() => {
-    if (authResponse?.type !== 'success' || !authResponse.params.code || !googleClientId) return;
+    if (authResponse.type === 'error') {
+      const msg =
+        authResponse.params?.error_description ||
+        authResponse.params?.error ||
+        authResponse.error?.message ||
+        t('googleDriveAuthFailed');
+      notify(t('googleDriveSection'), msg, 'danger');
+      return;
+    }
 
+    if (authResponse.type !== 'success') return;
+
+    const code = authResponse.params.code;
+    if (!code || !driveConfig.configured || handledAuthCodeRef.current === code) {
+      return;
+    }
+    handledAuthCodeRef.current = code;
+
+    let cancelled = false;
     const completeGoogleLink = async () => {
-      setDriveBusy(true);
+      setDriveBusyMode('auth');
       try {
-        const token = await AuthSession.exchangeCodeAsync(
-          {
-            clientId: googleClientId,
-            code: authResponse.params.code,
-            redirectUri,
-            scopes: DRIVE_SCOPES,
-            extraParams: { code_verifier: authRequest?.codeVerifier ?? '' },
-          },
-          GOOGLE_DISCOVERY
+        const token = await exchangeGoogleAuthCode({
+          code,
+          codeVerifier: authRequest?.codeVerifier,
+          redirectUri: driveConfig.redirectUri,
+          clientId: driveConfig.clientId,
+        });
+        const email = await fetchGoogleUserEmail(token.accessToken);
+        await saveGoogleDriveToken(token, email);
+        if (cancelled) return;
+        await reloadOverview();
+        notify(
+          t('googleDriveSection'),
+          email
+            ? t('googleDriveConnectedAs', { email })
+            : t('googleDriveSection'),
+          'success'
         );
-        const userInfo = await AuthSession.fetchUserInfoAsync({ accessToken: token.accessToken }, GOOGLE_DISCOVERY);
-        await saveGoogleDriveToken(token, typeof userInfo.email === 'string' ? userInfo.email : null);
-        refetchDriveState();
-        Alert.alert('Google Drive connected', 'Backups will be stored privately in your Google Drive app data.');
-      } catch (error) {
-        Alert.alert('Google Drive', error instanceof Error ? error.message : 'Could not connect Google Drive.');
+      } catch (err) {
+        if (cancelled) return;
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : t('googleDriveAuthFailed');
+        notify(t('googleDriveSection'), msg, 'danger');
       } finally {
-        setDriveBusy(false);
+        if (!cancelled) setDriveBusyMode(null);
       }
     };
 
-    completeGoogleLink();
-  }, [authRequest?.codeVerifier, authResponse, googleClientId, redirectUri, refetchDriveState]);
+    void completeGoogleLink();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    authRequest?.codeVerifier,
+    authResponse,
+    driveConfig.clientId,
+    driveConfig.configured,
+    driveConfig.redirectUri,
+    notify,
+    reloadOverview,
+    t,
+  ]);
+
+  const locale = lang === 'gu' ? 'gu-IN' : 'en-IN';
+  const formatTimestamp = (
+    iso: string | null,
+    emptyKey: 'neverUpdated' | 'neverExported' | 'googleDriveNeverBackedUp'
+  ) => (iso ? formatDateTimeDisplay(new Date(iso), locale) : t(emptyKey));
+
+  const handleSaveBusinessName = () => {
+    setBusinessName(businessNameInput.trim());
+    setNameJustSaved(true);
+    if (nameSavedTimerRef.current) clearTimeout(nameSavedTimerRef.current);
+    nameSavedTimerRef.current = setTimeout(() => {
+      nameSavedTimerRef.current = null;
+      setNameJustSaved(false);
+    }, 1500);
+    toast?.showToast({ message: t('save'), tone: 'success' });
+  };
+
+  const handleToggleAutoBackup = async (value: boolean) => {
+    try {
+      await setAutoBackupEnabled(value);
+      await reloadOverview();
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : t('actionFailed');
+      notify(t('googleDriveAutoBackupTitle'), msg, 'danger');
+    }
+  };
+
+  const handleChangeAutoBackupHour = async (hour: EveningBackupHour) => {
+    try {
+      await setAutoBackupHour(hour);
+      await reloadOverview();
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : t('actionFailed');
+      notify(t('googleDriveAutoBackupTitle'), msg, 'danger');
+    }
+  };
 
   const handleToggleDeviceContacts = async (value: boolean) => {
-    if (value) {
-      const granted = await ensureContactsPermission();
-      if (!granted) {
-        Alert.alert(t('useDeviceContactsTitle'), t('contactsPermissionDenied'));
+    try {
+      if (value) {
+        const granted = await ensureContactsPermission();
+        if (!granted) {
+          Alert.alert(t('useDeviceContactsTitle'), t('contactsPermissionDenied'));
+          return;
+        }
+      }
+      await setSetting(USE_DEVICE_CONTACTS_KEY, value ? 'true' : 'false');
+      await reloadOverview();
+    } catch {
+      notify(t('useDeviceContactsTitle'), t('saveFailed'), 'danger');
+    }
+  };
+
+  const runCsvExport = async (domain: 'customers' | 'business' | 'lic') => {
+    setExportingDomain(domain);
+    const dateStr = new Date().toISOString().slice(0, 10);
+    try {
+      if (domain === 'customers') {
+        const rows = await getAllCustomersForExport();
+        if (rows.length === 0) {
+          notify(t('exportToCsv'), t('noCustomersToExport'), 'default');
+          return;
+        }
+        await exportAndShareCsv(
+          `backup_${dateStr}.csv`,
+          customersToCsv(rows),
+          t('exportToCsv')
+        );
+        await setSetting(LAST_CUSTOMER_EXPORT_KEY, new Date().toISOString());
+      } else if (domain === 'business') {
+        const rows = await getAllBusinessContactsForExport();
+        if (rows.length === 0) {
+          notify(t('exportToCsv'), t('noBusinessContactsToExport'), 'default');
+          return;
+        }
+        await exportAndShareCsv(
+          `business_backup_${dateStr}.csv`,
+          businessContactsToCsv(rows),
+          t('exportToCsv')
+        );
+        await setSetting(LAST_BUSINESS_EXPORT_KEY, new Date().toISOString());
+      } else {
+        const rows = await getAllLicCustomersForExport();
+        if (rows.length === 0) {
+          notify(t('exportToCsv'), t('noLicToExport'), 'default');
+          return;
+        }
+        await exportAndShareCsv(
+          `lic_backup_${dateStr}.csv`,
+          licCustomersToCsv(rows),
+          t('exportToCsv')
+        );
+        await setSetting(LAST_LIC_EXPORT_KEY, new Date().toISOString());
+      }
+      await reloadOverview();
+    } catch {
+      const errorKey =
+        domain === 'business'
+          ? 'exportBusinessFailed'
+          : domain === 'lic'
+            ? 'exportLicFailed'
+            : 'exportFailed';
+      notify(t('exportToCsv'), t(errorKey), 'danger');
+    } finally {
+      setExportingDomain(null);
+    }
+  };
+
+  const runClearData = async (domain: 'customers' | 'business' | 'lic') => {
+    const config =
+      domain === 'customers'
+        ? {
+            label: t('clearCustomers'),
+            confirmTitle: t('clearCustomersConfirmTitle'),
+            confirmMsg: (count: number) =>
+              t('clearCustomersConfirmMessage', { count: String(count) }),
+            clearedMsg: (count: number) =>
+              t('customersCleared', { count: String(count) }),
+            getCount: getActiveCustomerCount,
+            clearAll: clearAllCustomers,
+          }
+        : domain === 'business'
+          ? {
+              label: t('clearBusinessContacts'),
+              confirmTitle: t('clearBusinessConfirmTitle'),
+              confirmMsg: (count: number) =>
+                t('clearBusinessConfirmMessage', { count: String(count) }),
+              clearedMsg: (count: number) =>
+                t('businessContactsCleared', { count: String(count) }),
+              getCount: getActiveBusinessContactCount,
+              clearAll: clearAllBusinessContacts,
+            }
+          : {
+              label: t('clearLicPolicies'),
+              confirmTitle: t('clearLicConfirmTitle'),
+              confirmMsg: (count: number) =>
+                t('clearLicConfirmMessage', { count: String(count) }),
+              clearedMsg: (count: number) =>
+                t('licPoliciesCleared', { count: String(count) }),
+              getCount: getActiveLicCustomerCount,
+              clearAll: clearAllLicCustomers,
+            };
+
+    try {
+      const count = await config.getCount();
+      if (count === 0) {
+        notify(config.label, t('noDataToClear'), 'default');
         return;
       }
+
+      Alert.alert(config.confirmTitle, config.confirmMsg(count), [
+        { text: t('cancel'), style: 'cancel' },
+        {
+          text: t('delete'),
+          style: 'destructive',
+          onPress: () => {
+            void (async () => {
+              setClearingDomain(domain);
+              try {
+                const cleared = await config.clearAll();
+                await reloadOverview();
+                notify(config.label, config.clearedMsg(cleared), 'success');
+              } catch {
+                notify(config.label, t('actionFailed'), 'danger');
+              } finally {
+                setClearingDomain(null);
+              }
+            })();
+          },
+        },
+      ]);
+    } catch {
+      notify(config.label, t('actionFailed'), 'danger');
     }
-    setUseDeviceContacts(value);
-    setSetting(USE_DEVICE_CONTACTS_KEY, value ? 'true' : 'false');
-  };
-
-  const refetchTimestamps = useCallback(() => {
-    Promise.all([getLastCustomerUpdateTimestamp(), getLastBusinessUpdateTimestamp()]).then(([customerTs, businessTs]) => {
-      const latest = [customerTs, businessTs].filter((v): v is string => !!v).sort().at(-1) ?? null;
-      setLastDataUpdate(latest);
-    });
-    getSetting('lastCustomerExportAt').then(setLastCustomerExport);
-    getSetting('lastBusinessExportAt').then(setLastBusinessExport);
-  }, []);
-
-  useFocusEffect(refetchTimestamps);
-
-  const formatTimestamp = (iso: string | null, emptyKey: 'neverUpdated' | 'neverExported') =>
-    iso ? formatDateTimeDisplay(new Date(iso), lang === 'gu' ? 'gu-IN' : 'en-IN') : t(emptyKey);
-
-  const saveGoogleDriveToken = async (token: AuthSession.TokenResponse, email: string | null) => {
-    await setSetting('googleDriveAccessToken', token.accessToken);
-    await setSetting('googleDriveRefreshToken', token.refreshToken ?? (await getSetting('googleDriveRefreshToken')) ?? '');
-    await setSetting(
-      'googleDriveAccessTokenExpiresAt',
-      token.expiresIn ? String(Date.now() + token.expiresIn * 1000) : ''
-    );
-    await setSetting('googleDriveEmail', email ?? '');
-    await setSetting('googleDriveConnectedAt', new Date().toISOString());
-  };
-
-  const requireGoogleDriveConfig = () => {
-    if (googleClientId) return true;
-    Alert.alert(
-      'Google Drive setup needed',
-      `Add your Google OAuth client ID in app.json under extra.googleDriveOAuth. Redirect URI for this build:\n\n${redirectUri}`
-    );
-    return false;
-  };
-
-  const getGoogleDriveAccessToken = async (): Promise<string> => {
-    if (!requireGoogleDriveConfig()) throw new Error('Google Drive is not configured.');
-
-    const accessToken = await getSetting('googleDriveAccessToken');
-    const expiresAt = Number(await getSetting('googleDriveAccessTokenExpiresAt'));
-    if (accessToken && (!expiresAt || expiresAt > Date.now() + 60_000)) {
-      return accessToken;
-    }
-
-    const refreshToken = await getSetting('googleDriveRefreshToken');
-    if (refreshToken) {
-      const refreshed = await AuthSession.refreshAsync(
-        { clientId: googleClientId, refreshToken, scopes: DRIVE_SCOPES },
-        GOOGLE_DISCOVERY
-      );
-      await saveGoogleDriveToken(refreshed, await getSetting('googleDriveEmail'));
-      return refreshed.accessToken;
-    }
-
-    throw new Error('Connect Google Drive first.');
   };
 
   const handleConnectGoogleDrive = async () => {
-    if (!requireGoogleDriveConfig()) return;
-    if (!authRequest) {
-      Alert.alert('Google Drive', 'Google sign-in is still preparing. Try again in a moment.');
+    if (!driveConfig.configured) {
+      Alert.alert(
+        t('googleDriveSection'),
+        `${t('googleDriveNotConfigured')}\n\n${driveConfig.message ?? ''}\n\n${driveConfig.redirectUri}`
+      );
       return;
     }
-    await promptGoogleAuth();
+    if (!authRequest) {
+      notify(t('googleDriveSection'), t('loading'), 'default');
+      return;
+    }
+    setDriveBusyMode('auth');
+    try {
+      await promptGoogleAuth();
+    } catch {
+      notify(t('googleDriveSection'), t('googleDriveAuthFailed'), 'danger');
+    } finally {
+      setDriveBusyMode(null);
+    }
   };
 
   const handleGoogleDriveBackup = async () => {
-    setDriveBusy(true);
+    setDriveBusyMode('backup');
     try {
       const token = await getGoogleDriveAccessToken();
-      const file = await uploadBackupToDrive(token);
-      const now = new Date().toISOString();
-      await setSetting('lastGoogleDriveBackupAt', now);
-      setLastDriveBackup(now);
-      Alert.alert('Backup complete', `Saved ${file.name} to Google Drive.`);
-    } catch (error) {
-      Alert.alert('Google Drive backup failed', error instanceof Error ? error.message : 'Try again.');
+      await uploadBackupToDrive(token);
+      await setLastGoogleDriveBackupAt(new Date().toISOString());
+      await reloadOverview();
+      notify(t('googleDriveSection'), t('googleDriveBackupSuccess'), 'success');
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : t('googleDriveBackupFailed');
+      notify(t('googleDriveSection'), message, 'danger');
     } finally {
-      setDriveBusy(false);
+      setDriveBusyMode(null);
     }
   };
 
-  const handleRestoreGoogleDriveBackup = async () => {
+  const handleRestoreGoogleDriveBackup = () => {
     Alert.alert(
-      'Restore latest backup?',
-      'This will replace local app data on this device with the latest Google Drive backup. Your Google Drive connection stays linked.',
+      t('googleDriveRestoreConfirmTitle'),
+      t('googleDriveRestoreConfirmMessage'),
       [
         { text: t('cancel'), style: 'cancel' },
         {
-          text: 'Restore',
+          text: t('googleDriveRestoreLatest'),
           style: 'destructive',
-          onPress: async () => {
-            setDriveBusy(true);
-            try {
-              const token = await getGoogleDriveAccessToken();
-              const payload = await downloadLatestBackupFromDrive(token);
-              await restoreBackupPayload(payload);
-              refetchTimestamps();
-              Alert.alert('Restore complete', `Restored backup from ${formatDateTimeDisplay(new Date(payload.createdAt), lang === 'gu' ? 'gu-IN' : 'en-IN')}.`);
-            } catch (error) {
-              Alert.alert('Google Drive restore failed', error instanceof Error ? error.message : 'Try again.');
-            } finally {
-              setDriveBusy(false);
-            }
+          onPress: () => {
+            void (async () => {
+              setDriveBusyMode('restore');
+              try {
+                const token = await getGoogleDriveAccessToken();
+                const payload = await downloadLatestBackupFromDrive(token);
+                await restoreBackupPayload(payload);
+                await reloadOverview();
+                notify(
+                  t('googleDriveSection'),
+                  t('googleDriveRestoreSuccess'),
+                  'success'
+                );
+              } catch (err) {
+                const message =
+                  err instanceof Error && err.message
+                    ? err.message
+                    : t('googleDriveRestoreFailed');
+                notify(t('googleDriveSection'), message, 'danger');
+              } finally {
+                setDriveBusyMode(null);
+              }
+            })();
           },
         },
       ]
     );
   };
 
-  const handleDisconnectGoogleDrive = async () => {
-    await setSetting('googleDriveAccessToken', '');
-    await setSetting('googleDriveRefreshToken', '');
-    await setSetting('googleDriveAccessTokenExpiresAt', '');
-    await setSetting('googleDriveEmail', '');
-    refetchDriveState();
-  };
-
-  const handleSaveBusinessName = () => {
-    setBusinessName(businessNameInput.trim());
-    setNameJustSaved(true);
-    setTimeout(() => setNameJustSaved(false), 1500);
-  };
-
-  const handleExport = async () => {
-    const allCustomers = await getAllCustomersForExport();
-    if (allCustomers.length === 0) {
-      Alert.alert(t('exportToCsv'), t('noCustomersToExport'));
-      return;
-    }
-    try {
-      const csv = customersToCsv(allCustomers);
-      const dateStr = new Date().toISOString().slice(0, 10);
-      const file = new File(Paths.cache, `backup_${dateStr}.csv`);
-      if (file.exists) file.delete();
-      file.create();
-      file.write(csv);
-      const now = new Date().toISOString();
-      await setSetting('lastCustomerExportAt', now);
-      setLastCustomerExport(now);
-      await Sharing.shareAsync(file.uri, { mimeType: 'text/csv', dialogTitle: t('exportToCsv') });
-    } catch {
-      Alert.alert(t('exportToCsv'), t('exportFailed'));
-    }
-  };
-
-  const handleExportBusiness = async () => {
-    const allContacts = await getAllBusinessContactsForExport();
-    if (allContacts.length === 0) {
-      Alert.alert(t('exportToCsv'), t('noBusinessContactsToExport'));
-      return;
-    }
-    try {
-      const csv = businessContactsToCsv(allContacts);
-      const dateStr = new Date().toISOString().slice(0, 10);
-      const file = new File(Paths.cache, `business_backup_${dateStr}.csv`);
-      if (file.exists) file.delete();
-      file.create();
-      file.write(csv);
-      const now = new Date().toISOString();
-      await setSetting('lastBusinessExportAt', now);
-      setLastBusinessExport(now);
-      await Sharing.shareAsync(file.uri, { mimeType: 'text/csv', dialogTitle: t('exportToCsv') });
-    } catch {
-      Alert.alert(t('exportToCsv'), t('exportFailed'));
-    }
-  };
-
-  const handleClearCustomers = async () => {
-    const count = await getActiveCustomerCount();
-    if (count === 0) {
-      Alert.alert(t('clearCustomers'), t('noDataToClear'));
-      return;
-    }
-    Alert.alert(t('clearCustomersConfirmTitle'), t('clearCustomersConfirmMessage', { count: String(count) }), [
-      { text: t('cancel'), style: 'cancel' },
-      {
-        text: t('delete'),
-        style: 'destructive',
-        onPress: async () => {
-          const cleared = await clearAllCustomers();
-          refetchTimestamps();
-          Alert.alert(t('clearCustomers'), t('customersCleared', { count: String(cleared) }));
+  const handleDisconnectGoogleDrive = () => {
+    Alert.alert(
+      t('googleDriveDisconnectConfirmTitle'),
+      t('googleDriveDisconnectConfirmMessage'),
+      [
+        { text: t('cancel'), style: 'cancel' },
+        {
+          text: t('googleDriveDisconnect'),
+          style: 'destructive',
+          onPress: () => {
+            void (async () => {
+              setDriveBusyMode('disconnect');
+              try {
+                await disconnectGoogleDrive();
+                await reloadOverview();
+                notify(
+                  t('googleDriveSection'),
+                  t('googleDriveDisconnected'),
+                  'success'
+                );
+              } catch {
+                notify(t('googleDriveSection'), t('actionFailed'), 'danger');
+              } finally {
+                setDriveBusyMode(null);
+              }
+            })();
+          },
         },
-      },
-    ]);
-  };
-
-  const handleClearBusinessContacts = async () => {
-    const count = await getActiveBusinessContactCount();
-    if (count === 0) {
-      Alert.alert(t('clearBusinessContacts'), t('noDataToClear'));
-      return;
-    }
-    Alert.alert(t('clearBusinessConfirmTitle'), t('clearBusinessConfirmMessage', { count: String(count) }), [
-      { text: t('cancel'), style: 'cancel' },
-      {
-        text: t('delete'),
-        style: 'destructive',
-        onPress: async () => {
-          const cleared = await clearAllBusinessContacts();
-          refetchTimestamps();
-          Alert.alert(t('clearBusinessContacts'), t('businessContactsCleared', { count: String(cleared) }));
-        },
-      },
-    ]);
-  };
-
-  const handleClearLicPolicies = async () => {
-    const count = await getActiveLicCustomerCount();
-    if (count === 0) {
-      Alert.alert(t('clearLicPolicies'), t('noDataToClear'));
-      return;
-    }
-    Alert.alert(t('clearLicConfirmTitle'), t('clearLicConfirmMessage', { count: String(count) }), [
-      { text: t('cancel'), style: 'cancel' },
-      {
-        text: t('delete'),
-        style: 'destructive',
-        onPress: async () => {
-          const cleared = await clearAllLicCustomers();
-          refetchTimestamps();
-          Alert.alert(t('clearLicPolicies'), t('licPoliciesCleared', { count: String(cleared) }));
-        },
-      },
-    ]);
+      ]
+    );
   };
 
   const handleCheckForUpdates = async () => {
     if (!Updates.isEnabled) {
-      Alert.alert(t('checkForUpdates'), t('updatesUnavailableDev'));
+      notify(t('checkForUpdates'), t('updatesUnavailableDev'), 'default');
       return;
     }
     setCheckingUpdate(true);
     try {
       const result = await Updates.checkForUpdateAsync();
       if (!result.isAvailable) {
-        Alert.alert(t('checkForUpdates'), t('upToDate'));
+        notify(t('checkForUpdates'), t('upToDate'), 'success');
         return;
       }
       await Updates.fetchUpdateAsync();
       Alert.alert(t('updateReadyTitle'), t('updateReadyMessage'), [
         { text: t('cancel'), style: 'cancel' },
-        { text: t('restartNow'), onPress: () => Updates.reloadAsync() },
+        {
+          text: t('restartNow'),
+          onPress: () => {
+            void Updates.reloadAsync().catch(() => {
+              notify(t('checkForUpdates'), t('updateCheckFailed'), 'danger');
+            });
+          },
+        },
       ]);
     } catch {
-      Alert.alert(t('checkForUpdates'), t('updateCheckFailed'));
+      notify(t('checkForUpdates'), t('updateCheckFailed'), 'danger');
     } finally {
       setCheckingUpdate(false);
     }
   };
 
   const appVersion = Constants.expoConfig?.version ?? '1.0.0';
+  const driveBusy = driveBusyMode !== null;
 
   return (
-    <ScrollView style={[styles.container, { backgroundColor: c.background }]} contentContainerStyle={styles.content}>
-      <Stack.Screen options={{ title: t('settingsTitle') }} />
+    <ScrollView
+      style={[styles.container, { backgroundColor: c.bg }]}
+      contentContainerStyle={styles.content}
+      keyboardShouldPersistTaps="handled"
+    >
+      <Stack.Screen options={{ title: t('stackTitleSettings') }} />
 
-      <Text style={[styles.sectionLabel, { color: c.textMuted }]}>{t('businessNameSection')}</Text>
-      <View style={[styles.card, { backgroundColor: c.surface, borderColor: c.border }]}>
-        <View style={styles.businessNameRow}>
-          <TextInput
-            value={businessNameInput}
-            onChangeText={setBusinessNameInput}
-            placeholder={t('businessNameSettingsPlaceholder')}
-            placeholderTextColor={c.textMuted}
-            style={[styles.input, { color: c.text, borderColor: c.border, backgroundColor: c.background }]}
+      <View style={styles.inner}>
+        {overviewError ? (
+          <ErrorBanner
+            message={t('loadFailed')}
+            retryLabel={t('retry')}
+            onRetry={() => void reloadOverview()}
           />
-          {businessNameDirty ? (
-            <Pressable
-              onPress={handleSaveBusinessName}
-              style={[styles.saveBtn, { backgroundColor: c.accentBg, borderColor: c.accent }]}
-            >
-              <Text style={{ color: c.accent, fontSize: 13, fontWeight: '600' }}>{t('save')}</Text>
-            </Pressable>
-          ) : nameJustSaved ? (
-            <View style={styles.savedIndicator}>
-              <Ionicons name="checkmark-circle" size={20} color={c.accent} />
+        ) : null}
+
+        {overviewLoading && !overview.lastDataUpdate && overview.counts.customers === 0 ? (
+          <LoadingState message={t('loading')} compact />
+        ) : null}
+
+        <SectionCard title={t('businessNameSection')} padded contentStyle={styles.cardPadded}>
+          <View style={styles.businessNameRow}>
+            <TextField
+              value={businessNameInput}
+              onChangeText={setBusinessNameInput}
+              placeholder={t('businessNameSettingsPlaceholder')}
+              containerStyle={styles.flexInput}
+              returnKeyType="done"
+              onSubmitEditing={() => {
+                if (businessNameDirty) handleSaveBusinessName();
+              }}
+            />
+            {businessNameDirty ? (
+              <Button
+                label={t('save')}
+                variant="secondary"
+                size="sm"
+                onPress={handleSaveBusinessName}
+              />
+            ) : nameJustSaved ? (
+              <View style={styles.savedIndicator} accessibilityLabel={t('save')}>
+                <Ionicons name="checkmark-circle" size={22} color={c.accent} />
+              </View>
+            ) : null}
+          </View>
+          <Text style={[styles.hintText, { color: c.textMuted }]}>
+            {t('businessNameHint')}
+          </Text>
+        </SectionCard>
+
+        <SectionCard title={t('useDeviceContactsTitle')} padded contentStyle={styles.cardPadded}>
+          <View style={styles.switchRow}>
+            <View style={styles.actionRowGroup}>
+              <Ionicons name="person-add-outline" size={18} color={c.text} />
+              <Text style={[styles.actionLabel, { color: c.text }]}>
+                {t('useDeviceContactsTitle')}
+              </Text>
             </View>
-          ) : null}
-        </View>
-        <Text style={[styles.businessNameHint, { color: c.textMuted }]}>{t('businessNameHint')}</Text>
-      </View>
-
-      <Text style={[styles.sectionLabel, { color: c.textMuted }]}>{t('useDeviceContactsTitle')}</Text>
-      <View style={[styles.card, { backgroundColor: c.surface, borderColor: c.border }]}>
-        <View style={[styles.actionRow, { borderBottomWidth: 0, justifyContent: 'space-between' }]}>
-          <View style={[styles.actionRowGroup, { flexShrink: 1 }]}>
-            <Ionicons name="person-add-outline" size={18} color={c.text} />
-            <Text style={{ color: c.text, fontSize: 15, flexShrink: 1 }}>{t('useDeviceContactsTitle')}</Text>
+            <Switch
+              value={overview.useDeviceContacts}
+              onValueChange={(value) => void handleToggleDeviceContacts(value)}
+              accessibilityLabel={t('useDeviceContactsTitle')}
+              trackColor={{ true: c.accent }}
+            />
           </View>
-          <Switch
-            value={useDeviceContacts}
-            onValueChange={handleToggleDeviceContacts}
-            trackColor={{ true: c.accent }}
+          <Text style={[styles.hintText, { color: c.textMuted }]}>
+            {t('useDeviceContactsHint')}
+          </Text>
+        </SectionCard>
+
+        <SectionCard title={t('language')} padded>
+          <SegmentedControl
+            options={[
+              { value: 'en', label: t('english') },
+              { value: 'gu', label: t('gujarati') },
+            ]}
+            value={lang}
+            onChange={(value) => setLang(value)}
+            accessibilityLabel={t('language')}
           />
-        </View>
-        <Text style={[styles.businessNameHint, { color: c.textMuted, paddingTop: 0 }]}>
-          {t('useDeviceContactsHint')}
-        </Text>
-      </View>
+        </SectionCard>
 
-      <Text style={[styles.sectionLabel, { color: c.textMuted }]}>{t('language')}</Text>
-      <View style={[styles.card, { backgroundColor: c.surface, borderColor: c.border }]}>
-        <OptionRow label={t('english')} selected={lang === 'en'} onPress={() => setLang('en')} />
-        <OptionRow label={t('gujarati')} selected={lang === 'gu'} onPress={() => setLang('gu')} showBottomBorder={false} />
-      </View>
+        <SectionCard title={t('theme')} padded>
+          <SegmentedControl
+            options={[
+              { value: 'light', label: t('light') },
+              { value: 'dark', label: t('dark') },
+            ]}
+            value={scheme}
+            onChange={(value) => setScheme(value)}
+            accessibilityLabel={t('theme')}
+          />
+        </SectionCard>
 
-      <Text style={[styles.sectionLabel, { color: c.textMuted }]}>{t('villagesSection')}</Text>
-      <View style={[styles.card, { backgroundColor: c.surface, borderColor: c.border }]}>
-        <Pressable
-          onPress={() => router.push('/manage-areas')}
-          style={[styles.actionRow, { borderBottomWidth: 0, justifyContent: 'space-between' }]}
-        >
-          <View style={styles.actionRowGroup}>
-            <Ionicons name="location-outline" size={18} color={c.text} />
-            <Text style={{ color: c.text, fontSize: 15 }}>{t('manageAreas')}</Text>
+        <SectionCard title={t('dataToolsSection')}>
+          <SettingsRowButton
+            icon="location-outline"
+            label={t('manageAreas')}
+            chevron
+            onPress={() => router.push('/manage-areas')}
+          />
+          <SettingsRowButton
+            icon="pricetag-outline"
+            label={t('manageCategories')}
+            chevron
+            onPress={() => router.push('/manage-categories')}
+          />
+          <SettingsRowButton
+            icon="copy-outline"
+            label={t('findDuplicates')}
+            chevron
+            showDivider={false}
+            onPress={() => router.push('/find-duplicates')}
+          />
+        </SectionCard>
+
+        <SectionCard title={t('backupRestoreCustomers')}>
+          <SettingsRowButton
+            icon="download-outline"
+            label={t('exportToCsv')}
+            busy={exportingDomain === 'customers'}
+            disabled={exportingDomain !== null}
+            onPress={() => void runCsvExport('customers')}
+          />
+          <SettingsRowButton
+            icon="cloud-upload-outline"
+            label={t('importFromCsv')}
+            chevron
+            onPress={() => router.push('/import')}
+          />
+          <InfoRow
+            label={t('lastExported')}
+            value={formatTimestamp(overview.lastCustomerExport, 'neverExported')}
+            tabular
+            showDivider={false}
+          />
+        </SectionCard>
+
+        <SectionCard title={t('backupRestoreBusiness')}>
+          <SettingsRowButton
+            icon="download-outline"
+            label={t('exportToCsv')}
+            busy={exportingDomain === 'business'}
+            disabled={exportingDomain !== null}
+            onPress={() => void runCsvExport('business')}
+          />
+          <SettingsRowButton
+            icon="cloud-upload-outline"
+            label={t('importFromCsv')}
+            chevron
+            onPress={() => router.push('/import-business')}
+          />
+          <InfoRow
+            label={t('lastExported')}
+            value={formatTimestamp(overview.lastBusinessExport, 'neverExported')}
+            tabular
+            showDivider={false}
+          />
+        </SectionCard>
+
+        <SectionCard title={t('backupRestoreLic')}>
+          <SettingsRowButton
+            icon="download-outline"
+            label={t('exportToCsv')}
+            busy={exportingDomain === 'lic'}
+            disabled={exportingDomain !== null}
+            onPress={() => void runCsvExport('lic')}
+          />
+          <SettingsRowButton
+            icon="cloud-upload-outline"
+            label={t('importFromCsv')}
+            chevron
+            onPress={() => router.push('/import-lic')}
+          />
+          <InfoRow
+            label={t('lastExported')}
+            value={formatTimestamp(overview.lastLicExport, 'neverExported')}
+            tabular
+            showDivider={false}
+          />
+        </SectionCard>
+
+        <SectionCard title={t('googleDriveSection')}>
+          <View style={[styles.driveHintBox, { borderBottomColor: c.border }]}>
+            <Text style={[styles.hintText, { color: c.textSecondary }]}>
+              {t('googleDriveHint')}
+            </Text>
+            {!driveConfig.configured ? (
+              <Text style={[styles.hintText, { color: c.warning }]}>
+                {t('googleDriveNotConfigured')}
+                {driveConfig.message ? ` ${driveConfig.message}` : ''}
+              </Text>
+            ) : null}
           </View>
-          <Ionicons name="chevron-forward" size={18} color={c.textMuted} />
-        </Pressable>
-      </View>
-
-      <Text style={[styles.sectionLabel, { color: c.textMuted }]}>{t('tabBusiness')}</Text>
-      <View style={[styles.card, { backgroundColor: c.surface, borderColor: c.border }]}>
-        <Pressable
-          onPress={() => router.push('/manage-categories')}
-          style={[styles.actionRow, { borderBottomWidth: 0, justifyContent: 'space-between' }]}
-        >
-          <View style={styles.actionRowGroup}>
-            <Ionicons name="pricetag-outline" size={18} color={c.text} />
-            <Text style={{ color: c.text, fontSize: 15 }}>{t('manageCategories')}</Text>
+          <SettingsRowButton
+            icon="logo-google"
+            label={
+              overview.drive.email
+                ? t('googleDriveConnectedAs', { email: overview.drive.email })
+                : t('googleDriveConnect')
+            }
+            busy={driveBusyMode === 'auth'}
+            disabled={driveBusy && driveBusyMode !== 'auth'}
+            onPress={() => void handleConnectGoogleDrive()}
+          />
+          <SettingsRowButton
+            icon="cloud-upload-outline"
+            label={
+              driveBusyMode === 'backup'
+                ? t('googleDriveBackingUp')
+                : t('googleDriveBackupNow')
+            }
+            busy={driveBusyMode === 'backup'}
+            disabled={driveBusy || !overview.drive.email}
+            onPress={() => void handleGoogleDriveBackup()}
+          />
+          <SettingsRowButton
+            icon="cloud-download-outline"
+            label={
+              driveBusyMode === 'restore'
+                ? t('googleDriveRestoring')
+                : t('googleDriveRestoreLatest')
+            }
+            busy={driveBusyMode === 'restore'}
+            disabled={driveBusy || !overview.drive.email}
+            onPress={handleRestoreGoogleDriveBackup}
+          />
+          {overview.drive.email ? (
+            <SettingsRowButton
+              icon="unlink-outline"
+              label={t('googleDriveDisconnect')}
+              danger
+              busy={driveBusyMode === 'disconnect'}
+              disabled={driveBusy && driveBusyMode !== 'disconnect'}
+              onPress={handleDisconnectGoogleDrive}
+            />
+          ) : null}
+          <View style={[styles.autoBackupBox, { borderBottomColor: c.border }]}>
+            <View style={styles.switchRow}>
+              <View style={styles.actionRowGroup}>
+                <Ionicons name="time-outline" size={18} color={c.text} />
+                <Text style={[styles.actionLabel, { color: c.text }]}>
+                  {t('googleDriveAutoBackupTitle')}
+                </Text>
+              </View>
+              <Switch
+                value={overview.autoBackup.enabled}
+                onValueChange={(value) => void handleToggleAutoBackup(value)}
+                accessibilityLabel={t('googleDriveAutoBackupTitle')}
+                trackColor={{ true: c.accent }}
+              />
+            </View>
+            {overview.autoBackup.enabled ? (
+              <View style={styles.autoBackupSchedule}>
+                <Text style={[styles.hintText, { color: c.textSecondary }]}>
+                  {t('googleDriveAutoBackupTimeLabel')}
+                </Text>
+                <SegmentedControl
+                  options={EVENING_HOUR_OPTIONS.map((hour) => ({
+                    value: String(hour),
+                    label: formatEveningHourShort(hour),
+                  }))}
+                  value={String(overview.autoBackup.hour)}
+                  onChange={(val) => void handleChangeAutoBackupHour(normalizeAutoBackupHour(val))}
+                  accessibilityLabel={t('googleDriveAutoBackupTimeLabel')}
+                />
+              </View>
+            ) : null}
+            <Text style={[styles.hintText, { color: c.textMuted }]}>
+              {overview.drive.email
+                ? t('googleDriveAutoBackupHint', {
+                    time: formatEveningHour(overview.autoBackup.hour),
+                  })
+                : overview.autoBackup.enabled
+                  ? t('googleDriveAutoBackupPendingConnectHint', {
+                      time: formatEveningHour(overview.autoBackup.hour),
+                    })
+                  : t('googleDriveAutoBackupConnectHint')}
+            </Text>
           </View>
-          <Ionicons name="chevron-forward" size={18} color={c.textMuted} />
-        </Pressable>
-      </View>
+          {overview.drive.connectedAt ? (
+            <InfoRow
+              label={t('googleDriveConnectedAt')}
+              value={formatTimestamp(
+                overview.drive.connectedAt,
+                'googleDriveNeverBackedUp'
+              )}
+              tabular
+            />
+          ) : null}
+          <InfoRow
+            label={t('googleDriveLastBackup')}
+            value={formatTimestamp(
+              overview.drive.lastBackupAt,
+              'googleDriveNeverBackedUp'
+            )}
+            tabular
+            showDivider={false}
+          />
+        </SectionCard>
 
-      <Text style={[styles.sectionLabel, { color: c.textMuted }]}>{t('theme')}</Text>
-      <View style={[styles.card, { backgroundColor: c.surface, borderColor: c.border }]}>
-        <OptionRow label={t('light')} selected={scheme === 'light'} onPress={() => setScheme('light')} />
-        <OptionRow label={t('dark')} selected={scheme === 'dark'} onPress={() => setScheme('dark')} showBottomBorder={false} />
-      </View>
+        <SectionCard title={t('dangerZoneSection')} contentStyle={{ borderColor: c.dangerBorder }}>
+          <SettingsRowButton
+            icon="trash-outline"
+            label={t('clearCustomers')}
+            danger
+            busy={clearingDomain === 'customers'}
+            disabled={clearingDomain !== null}
+            onPress={() => void runClearData('customers')}
+          />
+          <SettingsRowButton
+            icon="trash-outline"
+            label={t('clearBusinessContacts')}
+            danger
+            busy={clearingDomain === 'business'}
+            disabled={clearingDomain !== null}
+            onPress={() => void runClearData('business')}
+          />
+          <SettingsRowButton
+            icon="trash-outline"
+            label={t('clearLicPolicies')}
+            danger
+            busy={clearingDomain === 'lic'}
+            disabled={clearingDomain !== null}
+            showDivider={false}
+            onPress={() => void runClearData('lic')}
+          />
+        </SectionCard>
 
-      <Text style={[styles.sectionLabel, { color: c.textMuted }]}>{t('backupRestoreCustomers')}</Text>
-      <View style={[styles.card, { backgroundColor: c.surface, borderColor: c.border }]}>
-        <Pressable onPress={handleExport} style={[styles.actionRow, { borderBottomColor: c.border }]}>
-          <Ionicons name="download-outline" size={18} color={c.text} />
-          <Text style={{ color: c.text, fontSize: 15 }}>{t('exportToCsv')}</Text>
-        </Pressable>
-        <Pressable onPress={() => router.push('/import')} style={[styles.actionRow, { borderBottomColor: c.border }]}>
-          <Ionicons name="cloud-upload-outline" size={18} color={c.text} />
-          <Text style={{ color: c.text, fontSize: 15 }}>{t('importFromCsv')}</Text>
-        </Pressable>
-        <Text style={[styles.timestampRow, { color: c.textMuted }]}>
-          {t('lastExported')}: {formatTimestamp(lastCustomerExport, 'neverExported')}
-        </Text>
-      </View>
-
-      <Text style={[styles.sectionLabel, { color: c.textMuted }]}>{t('backupRestoreBusiness')}</Text>
-      <View style={[styles.card, { backgroundColor: c.surface, borderColor: c.border }]}>
-        <Pressable onPress={handleExportBusiness} style={[styles.actionRow, { borderBottomColor: c.border }]}>
-          <Ionicons name="download-outline" size={18} color={c.text} />
-          <Text style={{ color: c.text, fontSize: 15 }}>{t('exportToCsv')}</Text>
-        </Pressable>
-        <Pressable onPress={() => router.push('/import-business')} style={[styles.actionRow, { borderBottomColor: c.border }]}>
-          <Ionicons name="cloud-upload-outline" size={18} color={c.text} />
-          <Text style={{ color: c.text, fontSize: 15 }}>{t('importFromCsv')}</Text>
-        </Pressable>
-        <Text style={[styles.timestampRow, { color: c.textMuted }]}>
-          {t('lastExported')}: {formatTimestamp(lastBusinessExport, 'neverExported')}
-        </Text>
-      </View>
-
-      <Text style={[styles.sectionLabel, { color: c.textMuted }]}>Google Drive backup</Text>
-      <View style={[styles.card, { backgroundColor: c.surface, borderColor: c.border }]}>
-        <Pressable onPress={handleConnectGoogleDrive} style={[styles.actionRow, { borderBottomColor: c.border }]}>
-          <Ionicons name="logo-google" size={18} color={c.text} />
-          <Text style={{ color: c.text, fontSize: 15 }}>
-            {driveEmail ? `Connected: ${driveEmail}` : 'Connect Google Drive'}
-          </Text>
-        </Pressable>
-        <Pressable onPress={handleGoogleDriveBackup} disabled={driveBusy} style={[styles.actionRow, { borderBottomColor: c.border }]}>
-          {driveBusy ? <ActivityIndicator size="small" color={c.accent} /> : <Ionicons name="cloud-upload-outline" size={18} color={c.text} />}
-          <Text style={{ color: c.text, fontSize: 15 }}>Backup now to Google Drive</Text>
-        </Pressable>
-        <Pressable onPress={handleRestoreGoogleDriveBackup} disabled={driveBusy} style={[styles.actionRow, { borderBottomColor: c.border }]}>
-          <Ionicons name="cloud-download-outline" size={18} color={c.text} />
-          <Text style={{ color: c.text, fontSize: 15 }}>Restore latest backup</Text>
-        </Pressable>
-        {driveEmail ? (
-          <Pressable onPress={handleDisconnectGoogleDrive} style={[styles.actionRow, { borderBottomColor: c.border }]}>
-            <Ionicons name="unlink-outline" size={18} color={c.danger} />
-            <Text style={{ color: c.danger, fontSize: 15 }}>Disconnect Google Drive</Text>
-          </Pressable>
-        ) : null}
-        <Text style={[styles.timestampRow, { color: c.textMuted }]}>
-          Last Drive backup: {lastDriveBackup ? formatDateTimeDisplay(new Date(lastDriveBackup), lang === 'gu' ? 'gu-IN' : 'en-IN') : t('neverExported')}
-        </Text>
-        {!googleClientId ? (
-          <Text style={[styles.businessNameHint, { color: c.warning }]}>
-            Google OAuth client ID is not configured yet. Add it in app.json to enable sign-in.
-          </Text>
-        ) : null}
-      </View>
-
-      <Text style={[styles.sectionLabel, { color: c.textMuted }]}>{t('dataToolsSection')}</Text>
-      <View style={[styles.card, { backgroundColor: c.surface, borderColor: c.border }]}>
-        <Pressable
-          onPress={() => router.push('/find-duplicates')}
-          style={[styles.actionRow, { borderBottomWidth: 0, justifyContent: 'space-between' }]}
-        >
-          <View style={styles.actionRowGroup}>
-            <Ionicons name="copy-outline" size={18} color={c.text} />
-            <Text style={{ color: c.text, fontSize: 15 }}>{t('findDuplicates')}</Text>
-          </View>
-          <Ionicons name="chevron-forward" size={18} color={c.textMuted} />
-        </Pressable>
-      </View>
-
-      <Text style={[styles.sectionLabel, { color: c.textMuted }]}>{t('dangerZoneSection')}</Text>
-      <View style={[styles.card, { borderColor: c.dangerBg, backgroundColor: c.surface }]}>
-        <Pressable onPress={handleClearCustomers} style={[styles.actionRow, { borderBottomColor: c.border }]}>
-          <Ionicons name="trash-outline" size={18} color={c.danger} />
-          <Text style={{ color: c.danger, fontSize: 15 }}>{t('clearCustomers')}</Text>
-        </Pressable>
-        <Pressable onPress={handleClearBusinessContacts} style={[styles.actionRow, { borderBottomColor: c.border }]}>
-          <Ionicons name="trash-outline" size={18} color={c.danger} />
-          <Text style={{ color: c.danger, fontSize: 15 }}>{t('clearBusinessContacts')}</Text>
-        </Pressable>
-        <Pressable onPress={handleClearLicPolicies} style={[styles.actionRow, { borderBottomWidth: 0 }]}>
-          <Ionicons name="trash-outline" size={18} color={c.danger} />
-          <Text style={{ color: c.danger, fontSize: 15 }}>{t('clearLicPolicies')}</Text>
-        </Pressable>
-      </View>
-
-      <Text style={[styles.sectionLabel, { color: c.textMuted }]}>{t('appVersion')}</Text>
-      <View style={[styles.card, { backgroundColor: c.surface, borderColor: c.border }]}>
-        <View style={[styles.actionRow, { borderBottomColor: c.border }]}>
-          <Ionicons name="information-circle-outline" size={18} color={c.text} />
-          <Text style={{ color: c.text, fontSize: 15 }}>{appVersion}</Text>
-        </View>
-        <View style={[styles.actionRow, { borderBottomColor: c.border }]}>
-          <Ionicons name="time-outline" size={18} color={c.text} />
-          <Text style={{ color: c.text, fontSize: 15 }}>
-            {t('lastDataUpdated')}: {formatTimestamp(lastDataUpdate, 'neverUpdated')}
-          </Text>
-        </View>
-        <Pressable onPress={handleCheckForUpdates} style={[styles.actionRow, { borderBottomWidth: 0 }]}>
-          {checkingUpdate ? (
-            <ActivityIndicator size="small" color={c.accent} />
-          ) : (
-            <Ionicons name="refresh-outline" size={18} color={c.text} />
-          )}
-          <Text style={{ color: c.text, fontSize: 15 }}>
-            {checkingUpdate ? t('checkingForUpdates') : t('checkForUpdates')}
-          </Text>
-        </Pressable>
+        <SectionCard title={t('appVersion')}>
+          <InfoRow label={t('appVersion')} value={appVersion} tabular />
+          <InfoRow
+            label={t('lastDataUpdated')}
+            value={formatTimestamp(overview.lastDataUpdate, 'neverUpdated')}
+            tabular
+          />
+          <InfoRow label={t('tabContacts')} value={overview.counts.customers} tabular />
+          <InfoRow label={t('tabBusiness')} value={overview.counts.business} tabular />
+          <InfoRow label={t('tabLic')} value={overview.counts.lic} tabular />
+          <InfoRow label={t('tabSales')} value={overview.counts.products} tabular />
+          <InfoRow label={t('tabStock')} value={overview.counts.stock} tabular />
+          <SettingsRowButton
+            icon="refresh-outline"
+            label={checkingUpdate ? t('checkingForUpdates') : t('checkForUpdates')}
+            busy={checkingUpdate}
+            showDivider={false}
+            onPress={() => void handleCheckForUpdates()}
+          />
+        </SectionCard>
       </View>
     </ScrollView>
   );
@@ -601,36 +1092,76 @@ export default function SettingsScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  content: { padding: 16, paddingBottom: 40 },
-  sectionLabel: { fontSize: 12, marginBottom: 8, marginTop: 8, textTransform: 'uppercase' },
-  card: { borderWidth: 1, borderRadius: 10, overflow: 'hidden', marginBottom: 20 },
-  actionRow: {
+  content: {
+    padding: spacing.lg,
+    paddingBottom: spacing['3xl'],
+    alignItems: 'center',
+  },
+  inner: {
+    width: '100%',
+    maxWidth: 600,
+    gap: spacing.xl,
+  },
+  cardPadded: {
+    gap: spacing.sm,
+  },
+  businessNameRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-    paddingVertical: 14,
-    paddingHorizontal: 14,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: spacing.sm,
   },
-  actionRowGroup: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  businessNameRow: { flexDirection: 'row', alignItems: 'center', gap: 8, padding: 14 },
-  businessNameHint: { fontSize: 12, lineHeight: 16, paddingHorizontal: 14, paddingBottom: 14 },
-  input: {
+  flexInput: {
     flex: 1,
-    height: 40,
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    fontSize: 14,
   },
-  saveBtn: {
-    height: 40,
-    paddingHorizontal: 14,
-    borderRadius: 8,
-    borderWidth: 1,
+  savedIndicator: {
+    width: 44,
+    height: 44,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  savedIndicator: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
-  timestampRow: { fontSize: 12, paddingHorizontal: 14, paddingVertical: 10 },
+  switchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+    minHeight: 44,
+  },
+  actionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+    minHeight: 48,
+    paddingVertical: spacing.md,
+    paddingHorizontal: spacing.lg,
+  },
+  actionRowGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    flex: 1,
+    minWidth: 0,
+  },
+  actionLabel: {
+    ...typography.body,
+    flexShrink: 1,
+  },
+  driveHintBox: {
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    gap: spacing.xs + 2,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  autoBackupBox: {
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    gap: spacing.sm,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  autoBackupSchedule: {
+    gap: spacing.xs + 2,
+  },
+  hintText: {
+    ...typography.caption,
+  },
 });

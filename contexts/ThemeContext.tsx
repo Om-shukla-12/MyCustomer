@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useColorScheme as useSystemColorScheme } from 'react-native';
 
 import { getSetting, setSetting, type ThemeMode } from '@/lib/settings';
@@ -15,17 +15,31 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const [scheme, setSchemeState] = useState<ThemeMode>(systemScheme === 'dark' ? 'dark' : 'light');
 
   useEffect(() => {
-    getSetting('theme').then((value) => {
-      if (value === 'light' || value === 'dark') setSchemeState(value);
+    let cancelled = false;
+    getSetting('theme')
+      .then((value) => {
+        if (!cancelled && (value === 'light' || value === 'dark')) {
+          setSchemeState(value);
+        }
+      })
+      .catch((err) => {
+        console.warn('Failed to load theme setting:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const setScheme = useCallback((mode: ThemeMode) => {
+    setSchemeState(mode);
+    setSetting('theme', mode).catch((err) => {
+      console.warn('Failed to save theme setting:', err);
     });
   }, []);
 
-  const setScheme = (mode: ThemeMode) => {
-    setSchemeState(mode);
-    setSetting('theme', mode);
-  };
+  const value = useMemo(() => ({ scheme, setScheme }), [scheme, setScheme]);
 
-  return <ThemeContext.Provider value={{ scheme, setScheme }}>{children}</ThemeContext.Provider>;
+  return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
 }
 
 export function useThemeMode(): ThemeContextValue {

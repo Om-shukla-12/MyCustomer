@@ -1,23 +1,23 @@
-import { useEffect, useState } from 'react';
-import {
-  Alert,
-  KeyboardAvoidingView,
-  Platform,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-} from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import { useCallback, useEffect, useState } from 'react';
+import { Alert, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
-import { Control, Controller, useFieldArray, useForm } from 'react-hook-form';
+import { Controller, useFieldArray, useForm, type Control } from 'react-hook-form';
 
 import Colors from '@/constants/Colors';
+import { radius, spacing, tabularNums, typography } from '@/constants/theme';
 import { useColorScheme } from '@/components/useColorScheme';
 import { CategoryPicker } from '@/components/CategoryPicker';
 import { LabelInput } from '@/components/LabelInput';
+import {
+  Button,
+  EmptyState,
+  ErrorBanner,
+  IconButton,
+  LoadingState,
+  SectionCard,
+  TextField,
+  useToast,
+} from '@/components/ui';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { isValidMobile } from '@/lib/phone';
 import {
@@ -55,34 +55,31 @@ function ExtraNumberRow({
   const { t } = useLanguage();
 
   return (
-    <View style={[styles.extraCard, { borderColor: c.border }]}>
+    <View style={[styles.extraCard, { borderColor: c.border, backgroundColor: c.bg }]}>
       <View style={styles.extraHeader}>
-        <Controller
-          control={control}
-          name={`numbers.${index}.phoneNumber`}
-          render={({ field }) => (
-            <TextInput
-              value={field.value}
-              onChangeText={field.onChange}
-              placeholder={t('phoneNumberPlaceholder')}
-              placeholderTextColor={c.textMuted}
-              keyboardType="phone-pad"
-              style={[
-                styles.input,
-                styles.extraInput,
-                { color: c.text, borderColor: c.border, backgroundColor: c.surface },
-              ]}
-            />
-          )}
-        />
-        <Pressable
-          onPress={onRemove}
-          accessibilityRole="button"
+        <View style={styles.flexOne}>
+          <Controller
+            control={control}
+            name={`numbers.${index}.phoneNumber`}
+            render={({ field }) => (
+              <TextField
+                value={field.value}
+                onChangeText={field.onChange}
+                placeholder={t('phoneNumberPlaceholder')}
+                keyboardType="phone-pad"
+                style={tabularNums}
+              />
+            )}
+          />
+        </View>
+        <IconButton
+          icon="trash-outline"
+          tone="danger"
+          tinted
+          visualSize={40}
           accessibilityLabel={t('removeNumberA11y')}
-          style={styles.removeBtn}
-        >
-          <Ionicons name="trash-outline" size={18} color={c.danger} />
-        </Pressable>
+          onPress={onRemove}
+        />
       </View>
       <Controller
         control={control}
@@ -97,11 +94,16 @@ export default function BusinessContactFormScreen() {
   const c = Colors[useColorScheme()];
   const { t } = useLanguage();
   const router = useRouter();
+  const { showToast } = useToast();
   const { id } = useLocalSearchParams<{ id?: string }>();
   const existingId = id ? Number(id) : undefined;
   const isEdit = existingId !== undefined;
+  const isValidEditId = !isEdit || (Number.isInteger(existingId) && existingId > 0);
 
   const [loaded, setLoaded] = useState(!isEdit);
+  const [notFound, setNotFound] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   const {
     control,
@@ -112,10 +114,25 @@ export default function BusinessContactFormScreen() {
 
   const { fields, append, remove } = useFieldArray({ control, name: 'numbers' });
 
-  useEffect(() => {
-    if (!isEdit || !existingId) return;
-    getBusinessContactById(existingId).then((contact) => {
-      if (!contact) return;
+  const loadInitialData = useCallback(async () => {
+    if (!isEdit) {
+      setLoaded(true);
+      return;
+    }
+    setLoadError(null);
+    setNotFound(false);
+    if (!isValidEditId || !existingId) {
+      setNotFound(true);
+      setLoaded(true);
+      return;
+    }
+    try {
+      const contact = await getBusinessContactById(existingId);
+      if (!contact) {
+        setNotFound(true);
+        setLoaded(true);
+        return;
+      }
       reset({
         name: contact.name,
         categoryName: contact.categoryName,
@@ -124,145 +141,208 @@ export default function BusinessContactFormScreen() {
         numbers: contact.numbers.map((n) => ({ phoneNumber: n.phoneNumber, label: n.label })),
       });
       setLoaded(true);
-    });
-  }, [isEdit, existingId, reset]);
+    } catch (err) {
+      console.warn('Failed to load business contact:', err);
+      setLoadError(t('loadFailed'));
+      setLoaded(true);
+    }
+  }, [isEdit, isValidEditId, existingId, reset, t]);
+
+  useEffect(() => {
+    void loadInitialData();
+  }, [loadInitialData]);
+
+  const handleGoBack = () => {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/business');
+    }
+  };
 
   const performSave = async (values: FormValues) => {
-    await saveBusinessContact({
-      id: existingId,
-      name: values.name,
-      categoryName: values.categoryName,
-      primaryNumber: values.primaryNumber,
-      notes: values.notes,
-      numbers: values.numbers,
-    });
-    router.back();
+    setIsSubmitting(true);
+    try {
+      await saveBusinessContact({
+        id: existingId,
+        name: values.name,
+        categoryName: values.categoryName,
+        primaryNumber: values.primaryNumber,
+        notes: values.notes,
+        numbers: values.numbers,
+      });
+      handleGoBack();
+    } catch (err) {
+      console.warn('Failed to save business contact:', err);
+      showToast({ message: t('saveFailed'), tone: 'danger' });
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const onSubmit = async (values: FormValues) => {
-    const duplicate = await findDuplicateBusinessContactByPhone(values.primaryNumber, existingId);
-    if (duplicate) {
-      Alert.alert(t('duplicateTitle'), t('duplicateMessage', { name: duplicate.name }), [
-        { text: t('cancel'), style: 'cancel' },
-        {
-          text: t('editExisting'),
-          onPress: () => router.replace({ pathname: '/business/form', params: { id: String(duplicate.id) } }),
-        },
-        { text: t('saveAnyway'), onPress: () => performSave(values) },
-      ]);
-      return;
+    if (isSubmitting) return;
+    setIsSubmitting(true);
+    try {
+      const duplicate = await findDuplicateBusinessContactByPhone(values.primaryNumber, existingId);
+      if (duplicate) {
+        setIsSubmitting(false);
+        Alert.alert(t('duplicateTitle'), t('duplicateMessage', { name: duplicate.name }), [
+          { text: t('cancel'), style: 'cancel' },
+          {
+            text: t('editExisting'),
+            onPress: () => router.replace({ pathname: '/business/form', params: { id: String(duplicate.id) } }),
+          },
+          { text: t('saveAnyway'), onPress: () => void performSave(values) },
+        ]);
+        return;
+      }
+      await saveBusinessContact({
+        id: existingId,
+        name: values.name,
+        categoryName: values.categoryName,
+        primaryNumber: values.primaryNumber,
+        notes: values.notes,
+        numbers: values.numbers,
+      });
+      handleGoBack();
+    } catch (err) {
+      console.warn('Failed to save business contact:', err);
+      showToast({ message: t('saveFailed'), tone: 'danger' });
+    } finally {
+      setIsSubmitting(false);
     }
-    await performSave(values);
   };
 
   if (!loaded) {
-    return <View style={[styles.container, { backgroundColor: c.background }]} />;
+    return (
+      <View style={[styles.container, { backgroundColor: c.bg }]}>
+        <Stack.Screen options={{ title: isEdit ? t('editBusinessContactTitle') : t('addBusinessContactTitle') }} />
+        <LoadingState message={t('loading')} />
+      </View>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <View style={[styles.container, { backgroundColor: c.bg }]}>
+        <Stack.Screen options={{ title: isEdit ? t('editBusinessContactTitle') : t('addBusinessContactTitle') }} />
+        <View style={styles.centeredWrap}>
+          <ErrorBanner message={loadError} retryLabel={t('retry')} onRetry={() => void loadInitialData()} />
+        </View>
+      </View>
+    );
+  }
+
+  if (notFound) {
+    return (
+      <View style={[styles.container, { backgroundColor: c.bg }]}>
+        <Stack.Screen options={{ title: t('editBusinessContactTitle') }} />
+        <EmptyState
+          icon="business-outline"
+          title={t('noBusinessContactsFound')}
+          actionLabel={t('goToHomeScreen')}
+          onAction={handleGoBack}
+        />
+      </View>
+    );
   }
 
   return (
     <KeyboardAvoidingView
-      style={[styles.container, { backgroundColor: c.background }]}
+      style={[styles.container, { backgroundColor: c.bg }]}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
       <Stack.Screen options={{ title: isEdit ? t('editBusinessContactTitle') : t('addBusinessContactTitle') }} />
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-        <View style={styles.field}>
-          <Text style={[styles.label, { color: c.textSecondary }]}>{t('name')}</Text>
+        <SectionCard padded contentStyle={styles.cardBody}>
           <Controller
             control={control}
             name="name"
             rules={{ required: t('errorEnterName') }}
             render={({ field }) => (
-              <TextInput
+              <TextField
+                label={t('name')}
                 value={field.value}
                 onChangeText={field.onChange}
                 placeholder={t('businessNamePlaceholder')}
-                placeholderTextColor={c.textMuted}
-                style={[styles.input, { color: c.text, borderColor: c.border, backgroundColor: c.surface }]}
+                error={errors.name?.message}
               />
             )}
           />
-          {errors.name ? <Text style={[styles.error, { color: c.danger }]}>{errors.name.message}</Text> : null}
-        </View>
 
-        <View style={styles.field}>
-          <Text style={[styles.label, { color: c.textSecondary }]}>{t('category')}</Text>
-          <Controller
-            control={control}
-            name="categoryName"
-            rules={{ required: t('errorSelectCategory') }}
-            render={({ field }) => <CategoryPicker value={field.value} onChange={field.onChange} />}
-          />
-          {errors.categoryName ? (
-            <Text style={[styles.error, { color: c.danger }]}>{errors.categoryName.message}</Text>
-          ) : null}
-        </View>
+          <View style={styles.fieldGroup}>
+            <Text style={[styles.label, { color: c.textSecondary }]}>{t('category')}</Text>
+            <Controller
+              control={control}
+              name="categoryName"
+              rules={{ required: t('errorSelectCategory') }}
+              render={({ field }) => <CategoryPicker value={field.value} onChange={field.onChange} />}
+            />
+            {errors.categoryName ? (
+              <Text style={[styles.error, { color: c.danger }]} accessibilityRole="alert">
+                {errors.categoryName.message}
+              </Text>
+            ) : null}
+          </View>
 
-        <View style={styles.field}>
-          <Text style={[styles.label, { color: c.textSecondary }]}>{t('primaryNumberField')}</Text>
           <Controller
             control={control}
             name="primaryNumber"
             rules={{ validate: (value) => isValidMobile(value) || t('errorValidNumber') }}
             render={({ field }) => (
-              <TextInput
+              <TextField
+                label={t('primaryNumberField')}
                 value={field.value}
                 onChangeText={field.onChange}
                 placeholder={t('tenDigitPlaceholder')}
-                placeholderTextColor={c.textMuted}
                 keyboardType="phone-pad"
-                style={[styles.input, { color: c.text, borderColor: c.border, backgroundColor: c.surface }]}
+                style={tabularNums}
+                error={errors.primaryNumber?.message}
               />
             )}
           />
-          {errors.primaryNumber ? (
-            <Text style={[styles.error, { color: c.danger }]}>{errors.primaryNumber.message}</Text>
-          ) : null}
-        </View>
+        </SectionCard>
 
-        <View style={styles.field}>
-          <Text style={[styles.label, { color: c.textSecondary }]}>{t('additionalNumbers')}</Text>
+        <SectionCard title={t('additionalNumbers')} padded contentStyle={styles.cardBody}>
           {fields.map((item, index) => (
             <ExtraNumberRow key={item.id} control={control} index={index} onRemove={() => remove(index)} />
           ))}
-          <Pressable
+          <Button
+            label={t('addAnotherNumber')}
+            variant="outline"
+            icon="add"
+            fullWidth
             onPress={() => append({ phoneNumber: '', label: '' })}
-            style={[styles.addRowBtn, { borderColor: c.border }]}
-          >
-            <Ionicons name="add" size={16} color={c.accent} />
-            <Text style={{ color: c.accent, fontSize: 14, fontWeight: '500' }}>{t('addAnotherNumber')}</Text>
-          </Pressable>
-        </View>
+          />
+        </SectionCard>
 
-        <View style={styles.field}>
-          <Text style={[styles.label, { color: c.textSecondary }]}>{t('notes')}</Text>
+        <SectionCard padded contentStyle={styles.cardBody}>
           <Controller
             control={control}
             name="notes"
             render={({ field }) => (
-              <TextInput
+              <TextField
+                label={t('notes')}
                 value={field.value}
                 onChangeText={field.onChange}
                 placeholder={t('notesPlaceholder')}
-                placeholderTextColor={c.textMuted}
                 multiline
                 numberOfLines={3}
-                style={[
-                  styles.input,
-                  styles.notesInput,
-                  { color: c.text, borderColor: c.border, backgroundColor: c.surface },
-                ]}
               />
             )}
           />
-        </View>
+        </SectionCard>
 
-        <Pressable
+        <Button
+          label={t('saveBusinessContact')}
+          variant="primary"
+          size="lg"
+          fullWidth
+          loading={isSubmitting}
+          disabled={isSubmitting}
           onPress={handleSubmit(onSubmit)}
-          style={[styles.saveBtn, { backgroundColor: c.accentBg, borderColor: c.accent }]}
-        >
-          <Text style={{ color: c.accent, fontSize: 16, fontWeight: '600' }}>{t('saveBusinessContact')}</Text>
-        </Pressable>
+        />
       </ScrollView>
     </KeyboardAvoidingView>
   );
@@ -270,38 +350,29 @@ export default function BusinessContactFormScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  content: { padding: 16, gap: 16, paddingBottom: 40 },
-  field: { gap: 6 },
-  label: { fontSize: 12 },
-  input: {
-    height: 44,
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    fontSize: 15,
+  centeredWrap: { padding: spacing.lg, maxWidth: 600, width: '100%', alignSelf: 'center' },
+  content: {
+    padding: spacing.lg,
+    gap: spacing.lg,
+    paddingBottom: spacing['3xl'],
+    maxWidth: 600,
+    width: '100%',
+    alignSelf: 'center',
   },
-  notesInput: { height: 80, textAlignVertical: 'top', paddingTop: 10 },
-  error: { fontSize: 12 },
-  extraCard: { borderWidth: 1, borderRadius: 10, padding: 10, gap: 8, marginBottom: 10 },
-  extraHeader: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  extraInput: { flex: 1 },
-  removeBtn: { padding: 6 },
-  addRowBtn: {
+  cardBody: { gap: spacing.lg },
+  fieldGroup: { gap: spacing.xs + 2 },
+  flexOne: { flex: 1 },
+  label: { ...typography.meta, fontWeight: '600' },
+  error: { ...typography.caption },
+  extraCard: {
+    borderWidth: 1,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    gap: spacing.sm,
+  },
+  extraHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    borderWidth: 1,
-    borderRadius: 8,
-    borderStyle: 'dashed',
-    paddingVertical: 10,
-    justifyContent: 'center',
-  },
-  saveBtn: {
-    height: 48,
-    borderRadius: 8,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginTop: 4,
+    gap: spacing.sm,
   },
 });

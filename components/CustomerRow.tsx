@@ -1,9 +1,13 @@
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 
 import Colors from '@/constants/Colors';
+import { spacing, typography } from '@/constants/theme';
 import { useColorScheme } from '@/components/useColorScheme';
 import { CallButton } from '@/components/CallButton';
+import { IconButton } from '@/components/ui/IconButton';
+import { ListRow } from '@/components/ui/ListRow';
+import { getInitials } from '@/components/utils/initials';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { formatPhoneDisplay } from '@/lib/phone';
 import type { CustomerListItem } from '@/lib/queries';
@@ -17,17 +21,14 @@ type Props = {
   onToggleToday?: () => void;
 };
 
-function getInitials(name: string): string {
-  return name
-    .split(' ')
-    .filter(Boolean)
-    .map((w) => w[0])
-    .slice(0, 2)
-    .join('')
-    .toUpperCase();
-}
-
-export function CustomerRow({ customer, onPress, selectionMode, selected, addedToToday, onToggleToday }: Props) {
+export function CustomerRow({
+  customer,
+  onPress,
+  selectionMode,
+  selected,
+  addedToToday,
+  onToggleToday,
+}: Props) {
   const c = Colors[useColorScheme()];
   const { t } = useLanguage();
   const subtitle = customer.customerSince
@@ -35,9 +36,14 @@ export function CustomerRow({ customer, onPress, selectionMode, selected, addedT
     : formatPhoneDisplay(customer.primaryMobile);
 
   return (
-    <Pressable onPress={onPress} style={[styles.row, { borderBottomColor: c.border }]}>
-      <View style={styles.left}>
-        {selectionMode ? (
+    <ListRow
+      title={customer.name}
+      subtitle={subtitle}
+      selected={Boolean(selectionMode && selected)}
+      onPress={onPress}
+      accessibilityLabel={`${customer.name}, ${subtitle}`}
+      leading={
+        selectionMode ? (
           <Ionicons
             name={selected ? 'checkmark-circle' : 'ellipse-outline'}
             size={24}
@@ -47,52 +53,34 @@ export function CustomerRow({ customer, onPress, selectionMode, selected, addedT
           <View style={[styles.avatar, { backgroundColor: c.accentBg }]}>
             <Text style={[styles.avatarText, { color: c.accent }]}>{getInitials(customer.name)}</Text>
           </View>
-        )}
-        <View style={styles.textCol}>
-          <Text style={[styles.name, { color: c.text }]} numberOfLines={1}>
-            {customer.name}
-          </Text>
-          <Text style={[styles.subtitle, { color: c.textMuted }]} numberOfLines={1}>
-            {subtitle}
-          </Text>
-        </View>
-      </View>
-      {!selectionMode ? (
-        <View style={styles.actions}>
-          {onToggleToday ? (
-            <Pressable
-              onPress={onToggleToday}
-              accessibilityRole="button"
-              accessibilityLabel={t(addedToToday ? 'removeFromToday' : 'addToToday')}
-              style={styles.todayBtn}
-            >
-              <Ionicons
-                name={addedToToday ? 'calendar' : 'calendar-outline'}
+        )
+      }
+      trailing={
+        !selectionMode ? (
+          <View style={styles.actions}>
+            {onToggleToday ? (
+              <IconButton
+                icon={addedToToday ? 'calendar' : 'calendar-outline'}
                 size={20}
-                color={addedToToday ? c.accent : c.textMuted}
+                visualSize={36}
+                tone={addedToToday ? 'accent' : 'muted'}
+                tinted={Boolean(addedToToday)}
+                onPress={onToggleToday}
+                accessibilityLabel={t(addedToToday ? 'removeFromToday' : 'addToToday')}
               />
-            </Pressable>
-          ) : null}
-          <CallButton phoneNumber={customer.primaryMobile} accessibilityLabel={`${t('call')} ${customer.name}`} />
-        </View>
-      ) : null}
-    </Pressable>
+            ) : null}
+            <CallButton
+              phoneNumber={customer.primaryMobile}
+              accessibilityLabel={`${t('call')} ${customer.name}`}
+            />
+          </View>
+        ) : null
+      }
+    />
   );
 }
 
 const styles = StyleSheet.create({
-  row: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: 12,
-    paddingHorizontal: 16,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  left: { flexDirection: 'row', alignItems: 'center', gap: 12, flexShrink: 1 },
-  textCol: { flexShrink: 1 },
-  actions: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-  todayBtn: { width: 34, height: 34, alignItems: 'center', justifyContent: 'center' },
   avatar: {
     width: 40,
     height: 40,
@@ -100,7 +88,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  avatarText: { fontSize: 14, fontWeight: '600' },
-  name: { fontSize: 15, fontWeight: '600' },
-  subtitle: { fontSize: 12, marginTop: 2 },
+  avatarText: {
+    ...typography.meta,
+    fontWeight: '700',
+  },
+  actions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
 });

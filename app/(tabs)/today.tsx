@@ -1,11 +1,13 @@
-import { useCallback, useState } from 'react';
-import { FlatList, StyleSheet, Text, View } from 'react-native';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { FlatList, RefreshControl, StyleSheet, Text, View } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 
-import Colors from '@/constants/Colors';
-import { useColorScheme } from '@/components/useColorScheme';
 import { SearchInput } from '@/components/SearchInput';
 import { TodayVisitRow } from '@/components/TodayVisitRow';
+import { EmptyState, ErrorBanner, LoadingState, useToast } from '@/components/ui';
+import { useColorScheme } from '@/components/useColorScheme';
+import Colors from '@/constants/Colors';
+import { spacing, tabularNums, typography } from '@/constants/theme';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { todayDateKey } from '@/lib/date';
 import {
@@ -19,67 +21,168 @@ import {
 export default function TodayScreen() {
   const c = Colors[useColorScheme()];
   const { t } = useLanguage();
+  const { showToast } = useToast();
   const router = useRouter();
   const [query, setQuery] = useState('');
   const [visits, setVisits] = useState<TodayVisitItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
 
-  const refetch = useCallback(() => {
-    getTodayVisits(todayDateKey(), query).then(setVisits);
-  }, [query]);
+  const mountedRef = useRef(true);
+  const reqIdRef = useRef(0);
+  const hasLoadedRef = useRef(false);
 
-  useFocusEffect(refetch);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqIdRef.current += 1;
+    };
+  }, []);
+
+  const loadVisits = useCallback(
+    async (mode: 'initial' | 'refresh' | 'silent') => {
+      const id = ++reqIdRef.current;
+      if (mode === 'initial') setLoading(true);
+      if (mode === 'refresh') setRefreshing(true);
+      setError(null);
+      try {
+        const result = await getTodayVisits(todayDateKey(), query);
+        if (mountedRef.current && id === reqIdRef.current) {
+          setVisits(result);
+          hasLoadedRef.current = true;
+        }
+      } catch (err) {
+        if (mountedRef.current && id === reqIdRef.current) {
+          setError(err instanceof Error ? err : new Error(String(err)));
+        }
+      } finally {
+        if (mountedRef.current && id === reqIdRef.current) {
+          if (mode === 'initial') setLoading(false);
+          if (mode === 'refresh') setRefreshing(false);
+        }
+      }
+    },
+    [query]
+  );
+
+  useFocusEffect(
+    useCallback(() => {
+      void loadVisits(hasLoadedRef.current ? 'silent' : 'initial');
+    }, [loadVisits])
+  );
+
+  const runMutation = async (fn: () => Promise<void>) => {
+    try {
+      await fn();
+      await loadVisits('silent');
+    } catch (err) {
+      console.warn('Today visit mutation failed:', err);
+      showToast({ message: t('actionFailed'), tone: 'danger' });
+    }
+  };
 
   const pendingCount = visits.filter((v) => v.status === 'pending').length;
 
   return (
-    <View style={[styles.container, { backgroundColor: c.background }]}>
-      <SearchInput value={query} onChangeText={setQuery} placeholder={t('searchTodayPlaceholder')} />
+    <View style={[styles.container, { backgroundColor: c.bg }]}>
+      <SearchInput
+        value={query}
+        onChangeText={setQuery}
+        placeholder={t('searchTodayPlaceholder')}
+        clearAccessibilityLabel={t('cancel')}
+      />
+
       {visits.length > 0 ? (
-        <Text style={[styles.summary, { color: c.textSecondary }]}>
+        <Text style={[styles.summary, tabularNums, { color: c.textSecondary }]}>
           {t('pendingCountSummary', { count: String(pendingCount) })}
         </Text>
       ) : null}
-      <FlatList
-        data={visits}
-        keyExtractor={(item) => String(item.id)}
-        renderItem={({ item, index }) => (
-          <TodayVisitRow
-            item={item}
-            onPress={() => router.push({ pathname: '/customer/[id]', params: { id: String(item.customerId) } })}
-            onToggleStatus={async () => {
-              await updateTodayVisitStatus(item.id, item.status === 'done' ? 'pending' : 'done');
-              refetch();
-            }}
-            onRemove={async () => {
-              await removeTodayVisit(item.id);
-              refetch();
-            }}
-            onMoveUp={async () => {
-              await reorderTodayVisit(todayDateKey(), item.id, 'up');
-              refetch();
-            }}
-            onMoveDown={async () => {
-              await reorderTodayVisit(todayDateKey(), item.id, 'down');
-              refetch();
-            }}
-            canMoveUp={index > 0}
-            canMoveDown={index < visits.length - 1}
+
+      {error ? (
+        <View style={styles.errorWrap}>
+          <ErrorBanner
+            message={t('loadFailed')}
+            retryLabel={t('retry')}
+            onRetry={() => void loadVisits('initial')}
           />
-        )}
-        ListEmptyComponent={
-          <View style={styles.empty}>
-            <Text style={{ color: c.textMuted, fontSize: 14, textAlign: 'center' }}>
-              {query ? t('noCustomersFound') : t('noVisitsToday')}
-            </Text>
-          </View>
-        }
-      />
+        </View>
+      ) : null}
+
+      {loading && !hasLoadedRef.current ? (
+        <LoadingState message={t('loading')} />
+      ) : (
+        <FlatList
+          data={visits}
+          keyExtractor={(item) => String(item.id)}
+          contentContainerStyle={[
+            styles.listContent,
+            visits.length === 0 && styles.emptyContent,
+          ]}
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={() => void loadVisits('refresh')}
+              tintColor={c.accent}
+              colors={[c.accent]}
+            />
+          }
+          renderItem={({ item, index }) => (
+            <TodayVisitRow
+              item={item}
+              onPress={() =>
+                router.push({ pathname: '/customer/[id]', params: { id: String(item.customerId) } })
+              }
+              onToggleStatus={() =>
+                void runMutation(() =>
+                  updateTodayVisitStatus(item.id, item.status === 'done' ? 'pending' : 'done')
+                )
+              }
+              onRemove={() => void runMutation(() => removeTodayVisit(item.id))}
+              onMoveUp={() =>
+                void runMutation(() => reorderTodayVisit(todayDateKey(), item.id, 'up'))
+              }
+              onMoveDown={() =>
+                void runMutation(() => reorderTodayVisit(todayDateKey(), item.id, 'down'))
+              }
+              canMoveUp={index > 0}
+              canMoveDown={index < visits.length - 1}
+            />
+          )}
+          ListEmptyComponent={
+            !error ? (
+              <EmptyState
+                icon="calendar-outline"
+                title={query.trim() ? t('noCustomersFound') : t('noVisitsToday')}
+                actionLabel={query.trim() ? undefined : t('tabAreas')}
+                actionIcon={query.trim() ? undefined : 'home-outline'}
+                onAction={query.trim() ? undefined : () => router.push('/areas')}
+              />
+            ) : null
+          }
+        />
+      )}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  summary: { fontSize: 13, paddingHorizontal: 16, paddingBottom: 8 },
-  empty: { padding: 32, alignItems: 'center' },
+  summary: {
+    ...typography.meta,
+    fontWeight: '600',
+    paddingHorizontal: spacing.lg,
+    paddingBottom: spacing.sm,
+  },
+  errorWrap: {
+    paddingHorizontal: spacing.lg,
+    paddingBottom: spacing.sm,
+  },
+  listContent: {
+    paddingBottom: spacing['2xl'],
+  },
+  emptyContent: {
+    flexGrow: 1,
+  },
 });

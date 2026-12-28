@@ -1,9 +1,10 @@
 import { useState } from 'react';
-import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { router, type Href } from 'expo-router';
 
 import Colors from '@/constants/Colors';
+import { elevation, hitTarget, radius, spacing, typography } from '@/constants/theme';
 import { useColorScheme } from '@/components/useColorScheme';
 import { useLanguage } from '@/contexts/LanguageContext';
 
@@ -21,53 +22,88 @@ type Props = {
 };
 
 export function Fab({ href = '/customer/form', accessibilityLabel, actions }: Props) {
-  const c = Colors[useColorScheme()];
+  const scheme = useColorScheme();
+  const c = Colors[scheme];
   const { t } = useLanguage();
   const [open, setOpen] = useState(false);
 
-  if (!actions) {
-    return (
-      <Pressable
-        onPress={() => router.push(href)}
-        accessibilityRole="button"
-        accessibilityLabel={accessibilityLabel ?? t('addCustomerLabel')}
-        style={[styles.fab, { backgroundColor: c.accentBg, borderColor: c.accent }]}
-      >
-        <Ionicons name="add" size={26} color={c.accent} />
-      </Pressable>
-    );
-  }
+  const resolvedLabel = accessibilityLabel ?? t('addCustomerLabel');
+
+  const handlePrimaryPress = () => {
+    if (actions) {
+      setOpen(true);
+    } else {
+      router.push(href);
+    }
+  };
 
   return (
     <>
-      <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
-        <Pressable style={styles.backdrop} onPress={() => setOpen(false)}>
-          <View style={styles.menuWrap}>
-            {actions.map((action) => (
-              <Pressable
-                key={action.key}
-                onPress={() => {
-                  setOpen(false);
-                  action.onPress();
-                }}
-                style={[styles.menuItem, { backgroundColor: c.surface, borderColor: c.border }]}
-              >
-                <Text style={{ color: c.text, fontSize: 14, fontWeight: '500' }}>{action.label}</Text>
-                <View style={[styles.menuIcon, { backgroundColor: c.accentBg }]}>
-                  <Ionicons name={action.icon} size={18} color={c.accent} />
-                </View>
-              </Pressable>
-            ))}
-          </View>
-        </Pressable>
-      </Modal>
+      {actions ? (
+        <Modal
+          visible={open}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setOpen(false)}
+        >
+          <Pressable
+            style={[styles.backdrop, { backgroundColor: c.scrim }]}
+            onPress={() => setOpen(false)}
+            accessibilityRole="button"
+            accessibilityLabel={t('cancel')}
+          >
+            <View style={styles.menuWrap}>
+              {actions.map((action) => (
+                <Pressable
+                  key={action.key}
+                  onPress={() => {
+                    setOpen(false);
+                    action.onPress();
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={action.label}
+                  android_ripple={Platform.OS === 'android' ? { color: c.surfaceAlt } : undefined}
+                  style={({ pressed }) => [
+                    styles.menuItem,
+                    {
+                      backgroundColor: c.surface,
+                      borderColor: c.border,
+                      transform: [{ scale: pressed ? 0.97 : 1 }],
+                    },
+                    elevation(scheme, 'popover'),
+                  ]}
+                >
+                  <Text style={[styles.menuLabel, { color: c.text }]}>{action.label}</Text>
+                  <View style={[styles.menuIcon, { backgroundColor: c.accentBg }]}>
+                    <Ionicons name={action.icon} size={18} color={c.accent} />
+                  </View>
+                </Pressable>
+              ))}
+            </View>
+          </Pressable>
+        </Modal>
+      ) : null}
       <Pressable
-        onPress={() => setOpen(true)}
+        onPress={handlePrimaryPress}
         accessibilityRole="button"
-        accessibilityLabel={accessibilityLabel ?? t('addCustomerLabel')}
-        style={[styles.fab, { backgroundColor: c.accentBg, borderColor: c.accent }]}
+        accessibilityLabel={resolvedLabel}
+        accessibilityState={actions ? { expanded: open } : undefined}
+        android_ripple={
+          Platform.OS === 'android'
+            ? { color: 'rgba(255, 255, 255, 0.25)', borderless: true, radius: 28 }
+            : undefined
+        }
+        style={({ pressed }) => [
+          styles.fab,
+          {
+            backgroundColor: c.accent,
+            opacity: pressed ? 0.9 : 1,
+            transform: [{ scale: pressed ? 0.94 : 1 }],
+          },
+          elevation(scheme, 'floating'),
+        ]}
       >
-        <Ionicons name="add" size={26} color={c.accent} />
+        <Ionicons name="add" size={28} color={c.accentSolidText} />
       </Pressable>
     </>
   );
@@ -76,32 +112,40 @@ export function Fab({ href = '/customer/form', accessibilityLabel, actions }: Pr
 const styles = StyleSheet.create({
   fab: {
     position: 'absolute',
-    right: 20,
-    bottom: 24,
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    borderWidth: 1,
+    right: spacing.xl,
+    bottom: spacing['2xl'],
+    width: 56,
+    height: 56,
+    borderRadius: 28,
     alignItems: 'center',
     justifyContent: 'center',
+    overflow: 'hidden',
   },
-  backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.25)' },
+  backdrop: {
+    flex: 1,
+  },
   menuWrap: {
     position: 'absolute',
-    right: 20,
-    bottom: 88,
-    gap: 10,
+    right: spacing.xl,
+    bottom: 92,
+    gap: spacing.sm + 2,
     alignItems: 'flex-end',
   },
   menuItem: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: spacing.sm + 2,
+    minHeight: hitTarget + 2,
     borderWidth: 1,
-    borderRadius: 999,
-    paddingLeft: 16,
+    borderRadius: radius.pill,
+    paddingLeft: spacing.lg,
     paddingRight: 6,
-    paddingVertical: 6,
+    paddingVertical: 5,
+    overflow: 'hidden',
+  },
+  menuLabel: {
+    ...typography.meta,
+    fontWeight: '600',
   },
   menuIcon: {
     width: 34,

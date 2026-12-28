@@ -18,7 +18,27 @@
         "monochromeImage": "./assets/images/android-icon-monochrome.png"
       },
       "predictiveBackGestureEnabled": false,
-      "package": "com.sbmshukla17.MyCustomers"
+      "package": "com.om12042005.MyCustomers",
+      "versionCode": 3,
+      "allowBackup": false,
+      "permissions": [
+        "android.permission.READ_CONTACTS",
+        "android.permission.WRITE_CONTACTS"
+      ],
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "category": [
+            "BROWSABLE",
+            "DEFAULT"
+          ],
+          "data": [
+            {
+              "scheme": "com.googleusercontent.apps.896283479397-fcujucslcvvij1ogifc7hbma2psl4hca"
+            }
+          ]
+        }
+      ]
     },
     "web": {
       "bundler": "metro",
@@ -52,7 +72,8 @@
         {
           "contactsPermission": "Allow $(PRODUCT_NAME) to access your contacts to detect existing entries and save customers to your phone."
         }
-      ]
+      ],
+      "expo-secure-store"
     ],
     "experiments": {
       "typedRoutes": true
@@ -62,18 +83,19 @@
     },
     "updates": {
       "checkAutomatically": "ON_LOAD",
-      "url": "https://u.expo.dev/4bad232e-c925-4b33-8574-b696facee1d3"
+      "url": "https://u.expo.dev/5adf86c9-35db-41cc-a75b-5e462a1554b7"
     },
     "extra": {
-      "router": {},
       "googleDriveOAuth": {
+        "clientId": "896283479397-m1j4g3iabcsurp4pbk7jdlvs6j4e868r.apps.googleusercontent.com",
         "webClientId": "896283479397-m1j4g3iabcsurp4pbk7jdlvs6j4e868r.apps.googleusercontent.com",
-        "androidClientId": "",
+        "androidClientId": "896283479397-fcujucslcvvij1ogifc7hbma2psl4hca.apps.googleusercontent.com",
         "iosClientId": ""
       },
       "eas": {
-        "projectId": "4bad232e-c925-4b33-8574-b696facee1d3"
+        "projectId": "5adf86c9-35db-41cc-a75b-5e462a1554b7"
       }
-    }
+    },
+    "owner": "om12042005"
   }
 }

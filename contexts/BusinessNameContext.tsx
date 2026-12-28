@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 
 import { getSetting, setSetting } from '@/lib/settings';
 
@@ -15,20 +15,32 @@ export function BusinessNameProvider({ children }: { children: ReactNode }) {
   const [businessName, setBusinessNameState] = useState('');
 
   useEffect(() => {
-    getSetting(SETTINGS_KEY).then((value) => {
-      if (value) setBusinessNameState(value);
+    let cancelled = false;
+    getSetting(SETTINGS_KEY)
+      .then((value) => {
+        if (!cancelled && value) {
+          setBusinessNameState(value);
+        }
+      })
+      .catch((err) => {
+        console.warn('Failed to load business name setting:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const setBusinessName = useCallback((name: string) => {
+    const trimmed = name.trim();
+    setBusinessNameState(trimmed);
+    setSetting(SETTINGS_KEY, trimmed).catch((err) => {
+      console.warn('Failed to save business name setting:', err);
     });
   }, []);
 
-  const setBusinessName = (name: string) => {
-    const trimmed = name.trim();
-    setBusinessNameState(trimmed);
-    setSetting(SETTINGS_KEY, trimmed);
-  };
+  const value = useMemo(() => ({ businessName, setBusinessName }), [businessName, setBusinessName]);
 
-  return (
-    <BusinessNameContext.Provider value={{ businessName, setBusinessName }}>{children}</BusinessNameContext.Provider>
-  );
+  return <BusinessNameContext.Provider value={value}>{children}</BusinessNameContext.Provider>;
 }
 
 export function useBusinessName(): BusinessNameContextValue {

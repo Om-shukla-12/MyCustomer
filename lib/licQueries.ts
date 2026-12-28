@@ -1,7 +1,8 @@
-import { and, desc, eq, like, ne, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ne, or, sql, type SQL } from 'drizzle-orm';
 
 import { db } from '@/db/client';
 import { areas, licCustomers, licLedgerEntries } from '@/db/schema';
+import { likeContains } from '@/lib/core/search';
 import { normalizePhone } from '@/lib/phone';
 import { findOrCreateArea } from '@/lib/queries';
 
@@ -76,20 +77,19 @@ export async function getLicCustomers(query?: string): Promise<LicCustomerListIt
       .orderBy(desc(licCustomers.installmentsDue), desc(totalDueSortKey));
   }
 
-  const pattern = `%${q}%`;
-  const digitsPattern = `%${normalizePhone(q)}%`;
+  const clauses: SQL[] = [
+    likeContains(licCustomers.assuredName, q),
+    likeContains(licCustomers.policyNo, q),
+    likeContains(areas.name, q),
+  ];
+  const digits = normalizePhone(q);
+  if (digits.length > 0) {
+    clauses.push(likeContains(licCustomers.phoneNumber, digits));
+  }
+  const searchCondition = or(...clauses);
+
   return base
-    .where(
-      and(
-        eq(licCustomers.isDeleted, false),
-        or(
-          like(licCustomers.assuredName, pattern),
-          like(licCustomers.policyNo, pattern),
-          like(licCustomers.phoneNumber, digitsPattern),
-          like(areas.name, pattern)
-        )
-      )
-    )
+    .where(and(eq(licCustomers.isDeleted, false), searchCondition))
     .orderBy(desc(licCustomers.installmentsDue), desc(totalDueSortKey));
 }
 
@@ -135,7 +135,8 @@ export async function findDuplicatePolicyNo(
         eq(licCustomers.isDeleted, false),
         excludeId ? ne(licCustomers.id, excludeId) : undefined
       )
-    );
+    )
+    .limit(1);
   return rows[0] ?? null;
 }
 
@@ -266,6 +267,21 @@ export type LicLedgerEntry = {
   balanceAfter: number;
 };
 
+export function computeInstallmentsDelta(
+  amountPaid: number,
+  installmentPremium: number | null | undefined,
+  explicitInstallmentsPaid?: number
+): number {
+  if (explicitInstallmentsPaid != null) {
+    return Math.max(0, Math.round(explicitInstallmentsPaid));
+  }
+  if (amountPaid <= 0) return 0;
+  if (installmentPremium != null && installmentPremium > 0) {
+    return Math.max(0, Math.round(amountPaid / installmentPremium));
+  }
+  return 1;
+}
+
 export async function getLicBalance(licCustomerId: number): Promise<number> {
   const rows = await db
     .select({
@@ -299,40 +315,118 @@ export type LicLedgerEntryInput = {
   amountPaid: number;
   paymentMethod?: string;
   notes?: string;
+  installmentsPaid?: number;
 };
 
 export async function addLicLedgerEntry(input: LicLedgerEntryInput): Promise<void> {
-  const balanceBefore = await getLicBalance(input.licCustomerId);
-  const balanceAfter = balanceBefore + input.requiredAmount - input.amountPaid;
   const now = new Date().toISOString();
 
-  await db.insert(licLedgerEntries).values({
-    licCustomerId: input.licCustomerId,
-    date: input.date,
-    requiredAmount: input.requiredAmount,
-    amountPaid: input.amountPaid,
-    paymentMethod: input.paymentMethod || null,
-    notes: input.notes || null,
-    balanceAfter,
-    createdAt: now,
-  });
+  db.transaction((tx) => {
+    const balanceRow = tx
+      .select({
+        total: sql<number>`coalesce(sum(${licLedgerEntries.requiredAmount} - ${licLedgerEntries.amountPaid}), 0)`,
+      })
+      .from(licLedgerEntries)
+      .where(eq(licLedgerEntries.licCustomerId, input.licCustomerId))
+      .get();
+    const balanceBefore = balanceRow?.total ?? 0;
+    const balanceAfter = balanceBefore + input.requiredAmount - input.amountPaid;
 
-  const policyRows = await db
-    .select({ installmentsDue: licCustomers.installmentsDue })
-    .from(licCustomers)
-    .where(eq(licCustomers.id, input.licCustomerId))
-    .limit(1);
-  const currentDue = policyRows[0]?.installmentsDue;
-  if (currentDue != null && currentDue > 0) {
-    await db
-      .update(licCustomers)
-      .set({ installmentsDue: currentDue - 1, updatedAt: now })
-      .where(eq(licCustomers.id, input.licCustomerId));
-  }
+    tx.insert(licLedgerEntries)
+      .values({
+        licCustomerId: input.licCustomerId,
+        date: input.date,
+        requiredAmount: input.requiredAmount,
+        amountPaid: input.amountPaid,
+        paymentMethod: input.paymentMethod || null,
+        notes: input.notes || null,
+        balanceAfter,
+        createdAt: now,
+      })
+      .run();
+
+    const policy = tx
+      .select({
+        installmentsDue: licCustomers.installmentsDue,
+        installmentPremium: licCustomers.installmentPremium,
+      })
+      .from(licCustomers)
+      .where(eq(licCustomers.id, input.licCustomerId))
+      .get();
+
+    const currentDue = policy?.installmentsDue;
+    const decrementBy = computeInstallmentsDelta(
+      input.amountPaid,
+      policy?.installmentPremium,
+      input.installmentsPaid
+    );
+
+    if (currentDue != null && currentDue > 0 && decrementBy > 0) {
+      tx.update(licCustomers)
+        .set({ installmentsDue: Math.max(0, currentDue - decrementBy), updatedAt: now })
+        .where(eq(licCustomers.id, input.licCustomerId))
+        .run();
+    }
+  });
 }
 
 export async function deleteLicLedgerEntry(id: number): Promise<void> {
-  await db.delete(licLedgerEntries).where(eq(licLedgerEntries.id, id));
+  const now = new Date().toISOString();
+
+  db.transaction((tx) => {
+    const entry = tx
+      .select({
+        id: licLedgerEntries.id,
+        licCustomerId: licLedgerEntries.licCustomerId,
+        amountPaid: licLedgerEntries.amountPaid,
+      })
+      .from(licLedgerEntries)
+      .where(eq(licLedgerEntries.id, id))
+      .get();
+    if (!entry) return;
+
+    tx.delete(licLedgerEntries).where(eq(licLedgerEntries.id, id)).run();
+
+    const remaining = tx
+      .select({
+        id: licLedgerEntries.id,
+        requiredAmount: licLedgerEntries.requiredAmount,
+        amountPaid: licLedgerEntries.amountPaid,
+        balanceAfter: licLedgerEntries.balanceAfter,
+      })
+      .from(licLedgerEntries)
+      .where(eq(licLedgerEntries.licCustomerId, entry.licCustomerId))
+      .orderBy(asc(licLedgerEntries.id))
+      .all();
+
+    let runningBalance = 0;
+    for (const row of remaining) {
+      runningBalance += row.requiredAmount - row.amountPaid;
+      if (row.balanceAfter !== runningBalance) {
+        tx.update(licLedgerEntries)
+          .set({ balanceAfter: runningBalance })
+          .where(eq(licLedgerEntries.id, row.id))
+          .run();
+      }
+    }
+
+    const policy = tx
+      .select({
+        installmentsDue: licCustomers.installmentsDue,
+        installmentPremium: licCustomers.installmentPremium,
+      })
+      .from(licCustomers)
+      .where(eq(licCustomers.id, entry.licCustomerId))
+      .get();
+
+    const restoreBy = computeInstallmentsDelta(entry.amountPaid, policy?.installmentPremium);
+    if (policy?.installmentsDue != null && restoreBy > 0) {
+      tx.update(licCustomers)
+        .set({ installmentsDue: policy.installmentsDue + restoreBy, updatedAt: now })
+        .where(eq(licCustomers.id, entry.licCustomerId))
+        .run();
+    }
+  });
 }
 
 export async function getActiveLicCustomerCount(): Promise<number> {

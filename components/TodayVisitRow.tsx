@@ -1,9 +1,11 @@
-import { Pressable, StyleSheet, Text, View } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import { StyleSheet, Text, View } from 'react-native';
 
 import Colors from '@/constants/Colors';
+import { spacing, typography } from '@/constants/theme';
 import { useColorScheme } from '@/components/useColorScheme';
 import { CallButton } from '@/components/CallButton';
+import { IconButton } from '@/components/ui/IconButton';
+import { ListRow } from '@/components/ui/ListRow';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { getAreaDisplayName } from '@/lib/areaDisplay';
 import type { TodayVisitItem } from '@/lib/todayVisits';
@@ -32,85 +34,85 @@ export function TodayVisitRow({
   const c = Colors[useColorScheme()];
   const { t, lang } = useLanguage();
   const done = item.status === 'done';
+  const areaDisplay = getAreaDisplayName({ name: item.areaName, nameGu: item.areaNameGu }, lang);
 
   return (
-    <Pressable onPress={onPress} style={[styles.row, { borderBottomColor: c.border }]}>
-      <View style={styles.topLine}>
-        <Pressable
+    <ListRow
+      title={item.name}
+      strikethrough={done}
+      onPress={onPress}
+      accessibilityLabel={`${item.name}, ${areaDisplay}`}
+      leading={
+        <IconButton
+          icon={done ? 'checkmark-circle' : 'ellipse-outline'}
+          size={24}
+          visualSize={36}
+          tone={done ? 'accent' : 'muted'}
           onPress={onToggleStatus}
-          accessibilityRole="button"
           accessibilityLabel={t(done ? 'markPending' : 'markVisited')}
-          style={styles.statusBtn}
-        >
-          <Ionicons
-            name={done ? 'checkmark-circle' : 'ellipse-outline'}
-            size={24}
-            color={done ? c.accent : c.textMuted}
-          />
-        </Pressable>
-        <Text
-          style={[styles.name, { color: done ? c.textMuted : c.text }, done && styles.strike]}
-          numberOfLines={1}
-        >
-          {item.name}
-        </Text>
-        <CallButton phoneNumber={item.primaryMobile} accessibilityLabel={`${t('call')} ${item.name}`} />
-      </View>
-      <View style={styles.bottomLine}>
-        <Text style={[styles.area, { color: c.textMuted }]} numberOfLines={1}>
-          {getAreaDisplayName({ name: item.areaName, nameGu: item.areaNameGu }, lang)}
-        </Text>
-        <View style={styles.utilActions}>
-          <Pressable
-            onPress={onMoveUp}
-            disabled={!canMoveUp}
-            accessibilityRole="button"
-            accessibilityLabel={t('reorderUpA11y')}
-            style={styles.utilBtn}
-          >
-            <Ionicons name="chevron-up" size={18} color={canMoveUp ? c.textSecondary : c.border} />
-          </Pressable>
-          <Pressable
-            onPress={onMoveDown}
-            disabled={!canMoveDown}
-            accessibilityRole="button"
-            accessibilityLabel={t('reorderDownA11y')}
-            style={styles.utilBtn}
-          >
-            <Ionicons name="chevron-down" size={18} color={canMoveDown ? c.textSecondary : c.border} />
-          </Pressable>
-          <Pressable
-            onPress={onRemove}
-            accessibilityRole="button"
-            accessibilityLabel={t('removeFromToday')}
-            style={styles.utilBtn}
-          >
-            <Ionicons name="close-circle-outline" size={18} color={c.danger} />
-          </Pressable>
+        />
+      }
+      trailing={
+        <CallButton
+          phoneNumber={item.primaryMobile}
+          accessibilityLabel={`${t('call')} ${item.name}`}
+        />
+      }
+      footer={
+        <View style={styles.footer}>
+          <Text style={[styles.area, { color: c.textMuted }]} numberOfLines={1}>
+            {areaDisplay}
+          </Text>
+          <View style={styles.utilActions}>
+            <IconButton
+              icon="chevron-up"
+              size={18}
+              visualSize={36}
+              color={canMoveUp ? c.textSecondary : c.border}
+              disabled={!canMoveUp}
+              onPress={onMoveUp}
+              accessibilityLabel={t('reorderUpA11y')}
+            />
+            <IconButton
+              icon="chevron-down"
+              size={18}
+              visualSize={36}
+              color={canMoveDown ? c.textSecondary : c.border}
+              disabled={!canMoveDown}
+              onPress={onMoveDown}
+              accessibilityLabel={t('reorderDownA11y')}
+            />
+            <IconButton
+              icon="close-circle-outline"
+              size={19}
+              visualSize={36}
+              tone="danger"
+              onPress={onRemove}
+              accessibilityLabel={t('removeFromToday')}
+            />
+          </View>
         </View>
-      </View>
-    </Pressable>
+      }
+    />
   );
 }
 
 const styles = StyleSheet.create({
-  row: {
-    paddingVertical: 10,
-    paddingHorizontal: 16,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    gap: 4,
-  },
-  topLine: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  statusBtn: { width: 24, height: 24, alignItems: 'center', justifyContent: 'center' },
-  name: { flex: 1, fontSize: 15, fontWeight: '600' },
-  strike: { textDecorationLine: 'line-through' },
-  bottomLine: {
+  footer: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingLeft: 34,
+    gap: spacing.sm,
+    paddingLeft: 48,
+    minHeight: 36,
   },
-  area: { fontSize: 12, flexShrink: 1 },
-  utilActions: { flexDirection: 'row', alignItems: 'center' },
-  utilBtn: { width: 30, height: 30, alignItems: 'center', justifyContent: 'center' },
+  area: {
+    ...typography.meta,
+    flexShrink: 1,
+  },
+  utilActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
 });

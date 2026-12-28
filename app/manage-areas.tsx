@@ -1,16 +1,40 @@
-import { useCallback, useState } from 'react';
-import { ActivityIndicator, Alert, FlatList, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Alert,
+  FlatList,
+  RefreshControl,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Stack, useFocusEffect } from 'expo-router';
 
-import Colors from '@/constants/Colors';
+import {
+  Button,
+  EmptyState,
+  ErrorBanner,
+  LoadingState,
+  SectionCard,
+  StatusBadge,
+  TextField,
+  useOptionalToast,
+} from '@/components/ui';
 import { useColorScheme } from '@/components/useColorScheme';
+import Colors from '@/constants/Colors';
+import { radius, spacing, typography } from '@/constants/theme';
 import { useLanguage } from '@/contexts/LanguageContext';
-import { createArea, getAreasWithCounts, updateAreaNameGu, type AreaWithCount } from '@/lib/queries';
+import { useAsyncQuery } from '@/hooks/useAsyncQuery';
+import {
+  createArea,
+  getAreasWithCounts,
+  updateAreaNameGu,
+  type AreaWithCount,
+} from '@/lib/queries';
 
 function AddLocationCard({ onAdded }: { onAdded: () => void }) {
-  const c = Colors[useColorScheme()];
   const { t } = useLanguage();
+  const toast = useOptionalToast();
   const [name, setName] = useState('');
   const [nameGu, setNameGu] = useState('');
   const [error, setError] = useState('');
@@ -27,6 +51,7 @@ function AddLocationCard({ onAdded }: { onAdded: () => void }) {
       await createArea(name, nameGu);
       setName('');
       setNameGu('');
+      toast?.showToast({ message: t('save'), tone: 'success' });
       onAdded();
     } catch (e) {
       if (e instanceof Error && e.message === 'duplicate') {
@@ -40,51 +65,72 @@ function AddLocationCard({ onAdded }: { onAdded: () => void }) {
   };
 
   return (
-    <View style={[styles.addCard, { backgroundColor: c.surface, borderColor: c.border }]}>
-      <TextInput
+    <SectionCard title={t('addLocation')} padded contentStyle={styles.addCardBody}>
+      <TextField
         value={name}
         onChangeText={(v) => {
           setName(v);
-          setError('');
+          if (error) setError('');
         }}
         placeholder={t('locationNamePlaceholder')}
-        placeholderTextColor={c.textMuted}
-        style={[styles.input, { color: c.text, borderColor: c.border, backgroundColor: c.background }]}
+        error={error || null}
+        clearable
+        clearAccessibilityLabel={t('cancel')}
+        returnKeyType="next"
       />
-      <TextInput
+      <TextField
         value={nameGu}
         onChangeText={setNameGu}
         placeholder={t('gujaratiNamePlaceholder')}
-        placeholderTextColor={c.textMuted}
-        style={[styles.input, { color: c.text, borderColor: c.border, backgroundColor: c.background }]}
+        clearable
+        clearAccessibilityLabel={t('cancel')}
+        returnKeyType="done"
+        onSubmitEditing={() => void handleAdd()}
       />
-      {error ? <Text style={[styles.error, { color: c.danger }]}>{error}</Text> : null}
-      <Pressable
-        onPress={handleAdd}
-        disabled={saving}
-        style={[styles.addBtn, { backgroundColor: c.accentBg, borderColor: c.accent }]}
-      >
-        {saving ? (
-          <ActivityIndicator size="small" color={c.accent} />
-        ) : (
-          <>
-            <Ionicons name="add" size={16} color={c.accent} />
-            <Text style={{ color: c.accent, fontSize: 14, fontWeight: '600' }}>{t('addLocation')}</Text>
-          </>
-        )}
-      </Pressable>
-    </View>
+      <Button
+        label={t('addLocation')}
+        icon="add"
+        variant="secondary"
+        loading={saving}
+        fullWidth
+        onPress={() => void handleAdd()}
+      />
+    </SectionCard>
   );
 }
 
-function AreaTranslationRow({ area, border }: { area: AreaWithCount; border: string }) {
+function AreaTranslationRow({
+  area,
+  isFirst,
+  isLast,
+}: {
+  area: AreaWithCount;
+  isFirst: boolean;
+  isLast: boolean;
+}) {
   const c = Colors[useColorScheme()];
   const { t } = useLanguage();
+  const toast = useOptionalToast();
   const [value, setValue] = useState(area.nameGu ?? '');
   const [savedValue, setSavedValue] = useState(area.nameGu ?? '');
   const [saving, setSaving] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dirty = value.trim() !== savedValue;
+
+  useEffect(() => {
+    setValue(area.nameGu ?? '');
+    setSavedValue(area.nameGu ?? '');
+  }, [area.nameGu]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
 
   const handleSave = async () => {
     const trimmed = value.trim();
@@ -93,40 +139,68 @@ function AreaTranslationRow({ area, border }: { area: AreaWithCount; border: str
       await updateAreaNameGu(area.id, trimmed || null);
       setSavedValue(trimmed);
       setJustSaved(true);
-      setTimeout(() => setJustSaved(false), 1500);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        setJustSaved(false);
+      }, 1500);
+      toast?.showToast({ message: t('save'), tone: 'success' });
     } catch {
-      Alert.alert(t('gujaratiNamePlaceholder'), t('saveFailed'));
+      if (toast) {
+        toast.showToast({ message: t('saveFailed'), tone: 'danger' });
+      } else {
+        Alert.alert(t('gujaratiNamePlaceholder'), t('saveFailed'));
+      }
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <View style={[styles.row, { borderBottomColor: border }]}>
-      <Text style={[styles.name, { color: c.text }]}>{area.name}</Text>
+    <View
+      style={[
+        styles.row,
+        {
+          backgroundColor: c.surface,
+          borderColor: c.border,
+          borderTopWidth: isFirst ? 1 : 0,
+          borderBottomWidth: isLast ? 1 : StyleSheet.hairlineWidth,
+          borderTopLeftRadius: isFirst ? radius.md : 0,
+          borderTopRightRadius: isFirst ? radius.md : 0,
+          borderBottomLeftRadius: isLast ? radius.md : 0,
+          borderBottomRightRadius: isLast ? radius.md : 0,
+        },
+      ]}
+    >
+      <View style={styles.rowHeader}>
+        <Text style={[styles.name, { color: c.text }]} numberOfLines={1}>
+          {area.name}
+        </Text>
+        <StatusBadge label={String(area.count)} tone="neutral" numeric />
+      </View>
       <View style={styles.inputRow}>
-        <TextInput
+        <TextField
           value={value}
           onChangeText={setValue}
           placeholder={t('gujaratiNamePlaceholder')}
-          placeholderTextColor={c.textMuted}
-          style={[styles.input, styles.rowInput, { color: c.text, borderColor: c.border, backgroundColor: c.surface }]}
+          containerStyle={styles.rowInput}
+          returnKeyType="done"
+          onSubmitEditing={() => {
+            if (dirty && !saving) void handleSave();
+          }}
         />
         {dirty ? (
-          <Pressable
-            onPress={handleSave}
-            disabled={saving}
-            style={[styles.saveBtn, { backgroundColor: c.accentBg, borderColor: c.accent }]}
-          >
-            {saving ? (
-              <ActivityIndicator size="small" color={c.accent} />
-            ) : (
-              <Text style={{ color: c.accent, fontSize: 13, fontWeight: '600' }}>{t('save')}</Text>
-            )}
-          </Pressable>
+          <Button
+            label={t('save')}
+            variant="secondary"
+            size="sm"
+            loading={saving}
+            accessibilityLabel={`${t('save')} ${area.name}`}
+            onPress={() => void handleSave()}
+          />
         ) : justSaved ? (
-          <View style={styles.savedIndicator}>
-            <Ionicons name="checkmark-circle" size={20} color={c.accent} />
+          <View style={styles.savedIndicator} accessibilityLabel={t('save')}>
+            <Ionicons name="checkmark-circle" size={22} color={c.accent} />
           </View>
         ) : null}
       </View>
@@ -137,32 +211,73 @@ function AreaTranslationRow({ area, border }: { area: AreaWithCount; border: str
 export default function ManageAreasScreen() {
   const c = Colors[useColorScheme()];
   const { t } = useLanguage();
-  const [areas, setAreas] = useState<AreaWithCount[]>([]);
+  const isFirstFocus = useRef(true);
 
-  const refetch = useCallback(() => {
-    getAreasWithCounts().then(setAreas);
-  }, []);
+  const loadAreas = useCallback(() => getAreasWithCounts(), []);
+  const {
+    data: areas,
+    loading,
+    refreshing,
+    error,
+    reload,
+    refresh,
+  } = useAsyncQuery<AreaWithCount[]>(loadAreas, [], { initialData: [] });
 
-  useFocusEffect(refetch);
+  useFocusEffect(
+    useCallback(() => {
+      if (isFirstFocus.current) {
+        isFirstFocus.current = false;
+        return;
+      }
+      void reload();
+    }, [reload])
+  );
 
   return (
-    <View style={[styles.container, { backgroundColor: c.background }]}>
-      <Stack.Screen options={{ title: t('manageAreas') }} />
+    <View style={[styles.container, { backgroundColor: c.bg }]}>
+      <Stack.Screen options={{ title: t('stackTitleManageAreas') }} />
       <FlatList
         data={areas}
         keyExtractor={(item) => String(item.id)}
-        renderItem={({ item }) => <AreaTranslationRow area={item} border={c.border} />}
+        contentContainerStyle={styles.listContent}
         keyboardShouldPersistTaps="handled"
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => void refresh()}
+            tintColor={c.accent}
+          />
+        }
+        renderItem={({ item, index }) => (
+          <View style={styles.itemWrap}>
+            <AreaTranslationRow
+              area={item}
+              isFirst={index === 0}
+              isLast={index === areas.length - 1}
+            />
+          </View>
+        )}
         ListHeaderComponent={
-          <View>
-            <Text style={[styles.hint, { color: c.textSecondary }]}>{t('manageAreasHint')}</Text>
-            <AddLocationCard onAdded={refetch} />
+          <View style={styles.headerWrap}>
+            <Text style={[styles.hint, { color: c.textSecondary }]}>
+              {t('manageAreasHint')}
+            </Text>
+            {error ? (
+              <ErrorBanner
+                message={t('loadFailed')}
+                retryLabel={t('retry')}
+                onRetry={() => void reload()}
+              />
+            ) : null}
+            <AddLocationCard onAdded={() => void reload()} />
           </View>
         }
         ListEmptyComponent={
-          <View style={styles.empty}>
-            <Text style={{ color: c.textMuted, fontSize: 14, textAlign: 'center' }}>{t('noAreasYet')}</Text>
-          </View>
+          loading ? (
+            <LoadingState message={t('loading')} compact />
+          ) : error ? null : (
+            <EmptyState icon="location-outline" title={t('noAreasManageYet')} />
+          )
         }
       />
     </View>
@@ -171,44 +286,57 @@ export default function ManageAreasScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  hint: { fontSize: 13, lineHeight: 18, paddingHorizontal: 16, paddingTop: 12, paddingBottom: 12 },
-  empty: { padding: 32, alignItems: 'center' },
-  addCard: {
-    marginHorizontal: 16,
-    marginBottom: 16,
-    padding: 12,
-    gap: 8,
-    borderWidth: 1,
-    borderRadius: 10,
+  listContent: {
+    padding: spacing.lg,
+    paddingBottom: spacing['3xl'],
   },
-  error: { fontSize: 12 },
-  addBtn: {
+  headerWrap: {
+    width: '100%',
+    maxWidth: 600,
+    alignSelf: 'center',
+    gap: spacing.md,
+    marginBottom: spacing.lg,
+  },
+  hint: {
+    ...typography.meta,
+  },
+  addCardBody: {
+    gap: spacing.sm + 2,
+  },
+  itemWrap: {
+    width: '100%',
+    maxWidth: 600,
+    alignSelf: 'center',
+  },
+  row: {
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    gap: spacing.sm,
+    borderLeftWidth: 1,
+    borderRightWidth: 1,
+  },
+  rowHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    height: 40,
-    borderWidth: 1,
-    borderRadius: 8,
+    justifyContent: 'space-between',
+    gap: spacing.sm,
   },
-  row: { paddingHorizontal: 16, paddingVertical: 12, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth },
-  name: { fontSize: 15, fontWeight: '600' },
-  inputRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  input: {
-    height: 40,
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    fontSize: 14,
+  name: {
+    ...typography.rowTitle,
+    flex: 1,
   },
-  rowInput: { flex: 1 },
-  saveBtn: {
-    height: 40,
-    paddingHorizontal: 14,
-    borderRadius: 8,
-    borderWidth: 1,
+  inputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  rowInput: {
+    flex: 1,
+  },
+  savedIndicator: {
+    width: 44,
+    height: 44,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  savedIndicator: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
 });

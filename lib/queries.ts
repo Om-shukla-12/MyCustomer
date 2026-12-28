@@ -1,8 +1,10 @@
-import { and, eq, gte, inArray, like, lt, ne, or, sql } from 'drizzle-orm';
+import { and, eq, gte, inArray, lt, ne, or, sql, type SQL } from 'drizzle-orm';
 
 import { db } from '@/db/client';
 import { additionalContacts, areas, customers, relationshipTags } from '@/db/schema';
+import { OTHER_TAG_NAME } from '@/lib/constants';
 import { USE_DEVICE_CONTACTS_KEY, syncCustomerToContacts } from '@/lib/contactsSync';
+import { likeContains } from '@/lib/core/search';
 import { normalizePhone } from '@/lib/phone';
 import { getSetting } from '@/lib/settings';
 
@@ -55,6 +57,13 @@ const listColumns = {
   customerSince: customers.customerSince,
 };
 
+function phoneMatchCandidates(normalized: string): string[] {
+  if (normalized.length === 10) {
+    return [normalized, `0${normalized}`, `91${normalized}`, `0091${normalized}`];
+  }
+  return [normalized];
+}
+
 export async function getLastCustomerUpdateTimestamp(): Promise<string | null> {
   const rows = await db.select({ max: sql<string | null>`max(${customers.updatedAt})` }).from(customers);
   return rows[0]?.max ?? null;
@@ -88,17 +97,19 @@ export type DateRange = { startISO: string; endISO: string };
 export async function searchCustomers(query: string, dateAddedFilter?: DateRange): Promise<CustomerListItem[]> {
   const q = query.trim();
 
-  const conditions = [eq(customers.isDeleted, false)];
+  const conditions: SQL[] = [eq(customers.isDeleted, false)];
   if (dateAddedFilter) {
     conditions.push(gte(customers.createdAt, dateAddedFilter.startISO));
     conditions.push(lt(customers.createdAt, dateAddedFilter.endISO));
   }
   if (q) {
-    const pattern = `%${q}%`;
-    const digitsPattern = `%${normalizePhone(q)}%`;
-    conditions.push(
-      or(like(customers.name, pattern), like(customers.primaryMobile, digitsPattern), like(areas.name, pattern))!
-    );
+    const clauses: SQL[] = [likeContains(customers.name, q), likeContains(areas.name, q)];
+    const digits = normalizePhone(q);
+    if (digits.length > 0) {
+      clauses.push(likeContains(customers.primaryMobile, digits));
+    }
+    const searchCondition = or(...clauses);
+    if (searchCondition) conditions.push(searchCondition);
   }
 
   return db
@@ -193,16 +204,18 @@ export async function findDuplicateByPhone(
   const normalized = normalizePhone(rawPhone);
   if (normalized.length < 10) return null;
 
+  const candidates = phoneMatchCandidates(normalized);
   const rows = await db
     .select({ id: customers.id, name: customers.name })
     .from(customers)
     .where(
       and(
-        eq(customers.primaryMobile, normalized),
+        inArray(customers.primaryMobile, candidates),
         eq(customers.isDeleted, false),
         excludeCustomerId ? ne(customers.id, excludeCustomerId) : undefined
       )
-    );
+    )
+    .limit(1);
   return rows[0] ?? null;
 }
 
@@ -218,9 +231,14 @@ export async function findCustomerByName(
     .from(customers)
     .innerJoin(areas, eq(customers.areaId, areas.id))
     .where(
-      and(eq(customers.isDeleted, false), excludeCustomerId ? ne(customers.id, excludeCustomerId) : undefined)
-    );
-  return rows.find((r) => r.name.trim().toLowerCase() === key) ?? null;
+      and(
+        eq(customers.isDeleted, false),
+        sql`lower(trim(${customers.name})) = ${key}`,
+        excludeCustomerId ? ne(customers.id, excludeCustomerId) : undefined
+      )
+    )
+    .limit(1);
+  return rows[0] ?? null;
 }
 
 function normalizeAreaKey(raw: string): string {
@@ -257,60 +275,97 @@ export async function createArea(rawName: string, rawNameGu?: string): Promise<n
   return inserted.id;
 }
 
+function ensureOtherTagIdSync(tx: Parameters<Parameters<typeof db.transaction>[0]>[0]): number {
+  const existing = tx
+    .select({ id: relationshipTags.id })
+    .from(relationshipTags)
+    .where(eq(relationshipTags.name, OTHER_TAG_NAME))
+    .get();
+  if (existing) return existing.id;
+
+  tx.insert(relationshipTags)
+    .values({ name: OTHER_TAG_NAME, isSystemDefault: true })
+    .onConflictDoNothing()
+    .run();
+
+  const ensured = tx
+    .select({ id: relationshipTags.id })
+    .from(relationshipTags)
+    .where(eq(relationshipTags.name, OTHER_TAG_NAME))
+    .get();
+  if (!ensured) {
+    throw new Error('Could not resolve fallback "Other" relationship tag.');
+  }
+  return ensured.id;
+}
+
 export async function saveCustomer(input: CustomerFormInput): Promise<number> {
   const areaId = await findOrCreateArea(input.areaName, input.areaNameGu);
   const normalizedPrimary = normalizePhone(input.primaryMobile);
   const now = new Date().toISOString();
-
-  let customerId: number;
-
-  if (input.id) {
-    await db
-      .update(customers)
-      .set({
-        name: input.name.trim(),
-        primaryMobile: normalizedPrimary,
-        areaId,
-        notes: input.notes?.trim() || null,
-        address: input.address?.trim() || null,
-        customerSince: input.customerSince || null,
-        updatedAt: now,
-      })
-      .where(eq(customers.id, input.id));
-    customerId = input.id;
-    await db.delete(additionalContacts).where(eq(additionalContacts.customerId, customerId));
-  } else {
-    const [inserted] = await db
-      .insert(customers)
-      .values({
-        name: input.name.trim(),
-        primaryMobile: normalizedPrimary,
-        areaId,
-        notes: input.notes?.trim() || null,
-        address: input.address?.trim() || null,
-        customerSince: input.customerSince || null,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning({ id: customers.id });
-    customerId = inserted.id;
-  }
-
   const validExtras = input.additionalContacts.filter((c) => c.phoneNumber.trim());
-  if (validExtras.length > 0) {
-    const tags = await getRelationshipTags();
-    const tagByName = new Map(tags.map((t) => [t.name, t.id]));
-    const otherTagId = tagByName.get('Other');
 
-    await db.insert(additionalContacts).values(
-      validExtras.map((c) => ({
-        customerId,
-        phoneNumber: normalizePhone(c.phoneNumber),
-        relationshipTagId: tagByName.get(c.tagName) ?? otherTagId!,
-        customLabel: c.tagName === 'Other' ? c.customLabel?.trim() || null : null,
-      }))
-    );
-  }
+  const customerId = db.transaction((tx) => {
+    let resolvedCustomerId: number;
+
+    if (input.id) {
+      tx.update(customers)
+        .set({
+          name: input.name.trim(),
+          primaryMobile: normalizedPrimary,
+          areaId,
+          notes: input.notes?.trim() || null,
+          address: input.address?.trim() || null,
+          customerSince: input.customerSince || null,
+          updatedAt: now,
+        })
+        .where(eq(customers.id, input.id))
+        .run();
+      resolvedCustomerId = input.id;
+      tx.delete(additionalContacts).where(eq(additionalContacts.customerId, resolvedCustomerId)).run();
+    } else {
+      const inserted = tx
+        .insert(customers)
+        .values({
+          name: input.name.trim(),
+          primaryMobile: normalizedPrimary,
+          areaId,
+          notes: input.notes?.trim() || null,
+          address: input.address?.trim() || null,
+          customerSince: input.customerSince || null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning({ id: customers.id })
+        .get();
+      if (!inserted) {
+        throw new Error('Failed to create customer record.');
+      }
+      resolvedCustomerId = inserted.id;
+    }
+
+    if (validExtras.length > 0) {
+      const tags = tx
+        .select({ id: relationshipTags.id, name: relationshipTags.name })
+        .from(relationshipTags)
+        .all();
+      const tagByName = new Map(tags.map((t) => [t.name, t.id]));
+      const fallbackTagId = tagByName.get(OTHER_TAG_NAME) ?? ensureOtherTagIdSync(tx);
+
+      tx.insert(additionalContacts)
+        .values(
+          validExtras.map((c) => ({
+            customerId: resolvedCustomerId,
+            phoneNumber: normalizePhone(c.phoneNumber),
+            relationshipTagId: tagByName.get(c.tagName) ?? fallbackTagId,
+            customLabel: c.tagName === OTHER_TAG_NAME ? c.customLabel?.trim() || null : null,
+          }))
+        )
+        .run();
+    }
+
+    return resolvedCustomerId;
+  });
 
   const useDeviceContacts = (await getSetting(USE_DEVICE_CONTACTS_KEY)) === 'true';
   if (useDeviceContacts) {
@@ -329,7 +384,7 @@ export async function saveCustomer(input: CustomerFormInput): Promise<number> {
       primaryMobile: normalizedPrimary,
       additionalNumbers: validExtras.map((c) => ({ phoneNumber: normalizePhone(c.phoneNumber), label: c.tagName })),
     });
-    if (resultId) {
+    if (resultId !== startingContactId) {
       await db.update(customers).set({ nativeContactId: resultId }).where(eq(customers.id, customerId));
     }
   }

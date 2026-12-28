@@ -1,11 +1,28 @@
-import { useCallback, useState } from 'react';
-import { Alert, FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import { useCallback, useRef } from 'react';
+import {
+  Alert,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  View,
+} from 'react-native';
 import { Stack, useFocusEffect } from 'expo-router';
 
-import Colors from '@/constants/Colors';
+import {
+  EmptyState,
+  ErrorBanner,
+  IconButton,
+  ListRow,
+  LoadingState,
+  SectionCard,
+  StatusBadge,
+  useOptionalToast,
+} from '@/components/ui';
 import { useColorScheme } from '@/components/useColorScheme';
+import Colors from '@/constants/Colors';
+import { spacing } from '@/constants/theme';
 import { useLanguage } from '@/contexts/LanguageContext';
+import { useAsyncQuery } from '@/hooks/useAsyncQuery';
 import {
   deleteBusinessCategory,
   getBusinessCategoriesWithCounts,
@@ -15,83 +32,148 @@ import {
 export default function ManageCategoriesScreen() {
   const c = Colors[useColorScheme()];
   const { t } = useLanguage();
-  const [categories, setCategories] = useState<BusinessCategoryWithCount[]>([]);
+  const toast = useOptionalToast();
+  const isFirstFocus = useRef(true);
 
-  const refetch = useCallback(() => {
-    getBusinessCategoriesWithCounts().then(setCategories);
-  }, []);
+  const loadCategories = useCallback(() => getBusinessCategoriesWithCounts(), []);
+  const {
+    data: categories,
+    loading,
+    refreshing,
+    error,
+    reload,
+    refresh,
+  } = useAsyncQuery<BusinessCategoryWithCount[]>(loadCategories, [], {
+    initialData: [],
+  });
 
-  useFocusEffect(refetch);
+  useFocusEffect(
+    useCallback(() => {
+      if (isFirstFocus.current) {
+        isFirstFocus.current = false;
+        return;
+      }
+      void reload();
+    }, [reload])
+  );
 
-  const handleDelete = (category: BusinessCategoryWithCount) => {
-    if (category.count > 0) {
-      Alert.alert(t('categoryInUseTitle'), t('categoryInUseMessage', { count: String(category.count) }));
-      return;
-    }
-    Alert.alert(t('deleteCategoryConfirmTitle', { name: category.name }), t('deleteCategoryConfirmMessage'), [
-      { text: t('cancel'), style: 'cancel' },
-      {
-        text: t('delete'),
-        style: 'destructive',
-        onPress: async () => {
-          try {
-            await deleteBusinessCategory(category.id);
-            refetch();
-          } catch {
-            Alert.alert(t('category'), t('saveFailed'));
-          }
-        },
-      },
-    ]);
-  };
+  const handleDelete = useCallback(
+    (category: BusinessCategoryWithCount) => {
+      if (category.count > 0) {
+        Alert.alert(
+          t('categoryInUseTitle'),
+          t('categoryInUseMessage', { count: String(category.count) })
+        );
+        return;
+      }
+      Alert.alert(
+        t('deleteCategoryConfirmTitle', { name: category.name }),
+        t('deleteCategoryConfirmMessage'),
+        [
+          { text: t('cancel'), style: 'cancel' },
+          {
+            text: t('delete'),
+            style: 'destructive',
+            onPress: async () => {
+              try {
+                await deleteBusinessCategory(category.id);
+                await reload();
+                toast?.showToast({ message: t('delete'), tone: 'success' });
+              } catch {
+                if (toast) {
+                  toast.showToast({ message: t('saveFailed'), tone: 'danger' });
+                } else {
+                  Alert.alert(t('category'), t('saveFailed'));
+                }
+              }
+            },
+          },
+        ]
+      );
+    },
+    [reload, t, toast]
+  );
 
   return (
-    <View style={[styles.container, { backgroundColor: c.background }]}>
-      <Stack.Screen options={{ title: t('manageCategories') }} />
-      <FlatList
-        data={categories}
-        keyExtractor={(item) => String(item.id)}
-        renderItem={({ item }) => (
-          <View style={[styles.row, { borderBottomColor: c.border }]}>
-            <View style={styles.rowText}>
-              <Text style={[styles.name, { color: c.text }]}>{item.name}</Text>
-              <Text style={[styles.count, { color: c.textMuted }]}>
-                {item.count} {item.count === 1 ? t('customerCountOne') : t('customerCountMany')}
-              </Text>
-            </View>
-            <Pressable
-              onPress={() => handleDelete(item)}
-              accessibilityRole="button"
-              accessibilityLabel={t('delete')}
-              style={styles.deleteBtn}
-            >
-              <Ionicons name="trash-outline" size={19} color={item.count > 0 ? c.textMuted : c.danger} />
-            </Pressable>
-          </View>
-        )}
-        ListEmptyComponent={
-          <View style={styles.empty}>
-            <Text style={{ color: c.textMuted, fontSize: 14, textAlign: 'center' }}>{t('noCategoriesYet')}</Text>
-          </View>
-        }
-      />
-    </View>
+    <ScrollView
+      style={[styles.container, { backgroundColor: c.bg }]}
+      contentContainerStyle={styles.content}
+      refreshControl={
+        <RefreshControl
+          refreshing={refreshing}
+          onRefresh={() => void refresh()}
+          tintColor={c.accent}
+        />
+      }
+    >
+      <Stack.Screen options={{ title: t('stackTitleManageCategories') }} />
+
+      <View style={styles.inner}>
+        {error ? (
+          <ErrorBanner
+            message={t('loadFailed')}
+            retryLabel={t('retry')}
+            onRetry={() => void reload()}
+          />
+        ) : null}
+
+        {loading && categories.length === 0 ? (
+          <LoadingState message={t('loading')} />
+        ) : categories.length === 0 && !error ? (
+          <EmptyState icon="pricetag-outline" title={t('noCategoriesYet')} />
+        ) : categories.length > 0 ? (
+          <SectionCard>
+            {categories.map((item, idx) => {
+              const countLabel = `${item.count} ${
+                item.count === 1 ? t('customerCountOne') : t('customerCountMany')
+              }`;
+              return (
+                <ListRow
+                  key={item.id}
+                  title={item.name}
+                  subtitle={countLabel}
+                  showDivider={idx < categories.length - 1}
+                  trailing={
+                    <View style={styles.trailing}>
+                      <StatusBadge
+                        label={String(item.count)}
+                        tone={item.count > 0 ? 'accent' : 'neutral'}
+                        numeric
+                      />
+                      <IconButton
+                        icon="trash-outline"
+                        tone={item.count > 0 ? 'muted' : 'danger'}
+                        size={18}
+                        accessibilityLabel={`${t('delete')} ${item.name}`}
+                        onPress={() => handleDelete(item)}
+                      />
+                    </View>
+                  }
+                />
+              );
+            })}
+          </SectionCard>
+        ) : null}
+      </View>
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  empty: { padding: 32, alignItems: 'center' },
-  row: {
+  content: {
+    padding: spacing.lg,
+    paddingBottom: spacing['3xl'],
+    alignItems: 'center',
+  },
+  inner: {
+    width: '100%',
+    maxWidth: 600,
+    gap: spacing.lg,
+  },
+  trailing: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: spacing.xs,
   },
-  rowText: { flexShrink: 1 },
-  name: { fontSize: 15, fontWeight: '600' },
-  count: { fontSize: 12, marginTop: 2 },
-  deleteBtn: { width: 34, height: 34, alignItems: 'center', justifyContent: 'center' },
 });

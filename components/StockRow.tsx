@@ -1,7 +1,9 @@
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, View } from 'react-native';
 
-import Colors from '@/constants/Colors';
-import { useColorScheme } from '@/components/useColorScheme';
+import { spacing } from '@/constants/theme';
+import { ListRow } from '@/components/ui/ListRow';
+import { StatusBadge } from '@/components/ui/StatusBadge';
+import { formatINR } from '@/components/utils/formatCurrency';
 import type { StockListItem } from '@/lib/salesQueries';
 
 type Props = {
@@ -10,42 +12,32 @@ type Props = {
 };
 
 export function StockRow({ item, onPress }: Props) {
-  const c = Colors[useColorScheme()];
   const sold = item.status === 'Sold';
+  const subtitle = [item.modelNumber, item.serialNumber].filter(Boolean).join(' · ');
 
   return (
-    <Pressable onPress={onPress} style={[styles.row, { borderBottomColor: c.border }]}>
-      <View style={styles.textCol}>
-        <Text style={[styles.name, { color: c.text }]} numberOfLines={1}>
-          {item.itemName}
-        </Text>
-        <Text style={[styles.subtitle, { color: c.textMuted }]} numberOfLines={1}>
-          {item.modelNumber} · {item.serialNumber}
-        </Text>
-        <Text style={[styles.meta, { color: c.textSecondary }]} numberOfLines={1}>
-          Dealer ₹{item.dealerPrice} · Billed {item.billingDate}
-        </Text>
-      </View>
-      <View style={[styles.badge, { backgroundColor: sold ? c.dangerBg : c.whatsappBg, borderColor: sold ? c.danger : c.whatsapp }]}>
-        <Text style={{ color: sold ? c.danger : c.whatsapp, fontSize: 12, fontWeight: '700' }}>{item.status}</Text>
-      </View>
-    </Pressable>
+    <ListRow
+      title={item.itemName}
+      subtitle={subtitle}
+      meta={`Billed ${item.billingDate}`}
+      metaTone="muted"
+      trailingValue={formatINR(item.dealerPrice)}
+      trailingTone="default"
+      onPress={onPress}
+      accessibilityLabel={`${item.itemName}, ${item.status}, Dealer ${formatINR(item.dealerPrice)}`}
+      footer={
+        <View style={styles.footer}>
+          <StatusBadge label={item.status} tone={sold ? 'danger' : 'success'} />
+        </View>
+      }
+    />
   );
 }
 
 const styles = StyleSheet.create({
-  row: {
+  footer: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-    paddingVertical: 14,
-    paddingHorizontal: 16,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    marginTop: spacing.xs,
   },
-  textCol: { flex: 1, gap: 4 },
-  name: { fontSize: 17, fontWeight: '600' },
-  subtitle: { fontSize: 13 },
-  meta: { fontSize: 13 },
-  badge: { borderWidth: 1, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 5 },
 });

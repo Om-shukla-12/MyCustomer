@@ -1,18 +1,32 @@
-import { useEffect, useState } from 'react';
-import { Alert, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { useCallback, useEffect, useState } from 'react';
+import { KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
-import { Controller, useForm } from 'react-hook-form';
+import { Controller, useForm, type Control } from 'react-hook-form';
 
 import Colors from '@/constants/Colors';
+import { spacing, tabularNums, typography } from '@/constants/theme';
 import { useColorScheme } from '@/components/useColorScheme';
+import {
+  Button,
+  Chip,
+  EmptyState,
+  ErrorBanner,
+  LoadingState,
+  SectionCard,
+  TextField,
+  useToast,
+} from '@/components/ui';
+import { useLanguage } from '@/contexts/LanguageContext';
+import { parsePositiveNumber } from '@/lib/core/validation';
+import { todayDateKey } from '@/lib/date';
 import { isValidMobile } from '@/lib/phone';
 import { getCustomerById } from '@/lib/queries';
 import {
   findDuplicateProductSerial,
   getAvailableStockItems,
   getProductById,
+  getStockItemById,
   saveProduct,
-  todayIsoDate,
   type StockListItem,
 } from '@/lib/salesQueries';
 
@@ -33,89 +47,198 @@ type FormValues = {
   guarantorVillage: string;
 };
 
+const EMPTY_VALUES: FormValues = {
+  productName: '',
+  modelNumber: '',
+  serialNumber: '',
+  purchaseDate: todayDateKey(),
+  salePrice: '',
+  nextFollowUpDate: '',
+  productNote: '',
+  customerName: '',
+  customerPhone: '',
+  customerAddress: '',
+  guarantorName: '',
+  guarantorMobile: '',
+  guarantorAddress: '',
+  guarantorVillage: '',
+};
+
+function FormField({
+  control,
+  name,
+  label,
+  placeholder,
+  error,
+  requiredMessage,
+  validate,
+  keyboardType = 'default',
+  multiline = false,
+  tabular = false,
+  prefix,
+}: {
+  control: Control<FormValues>;
+  name: keyof FormValues;
+  label: string;
+  placeholder?: string;
+  error?: string;
+  requiredMessage?: string;
+  validate?: (value: string) => true | string;
+  keyboardType?: 'default' | 'decimal-pad' | 'phone-pad';
+  multiline?: boolean;
+  tabular?: boolean;
+  prefix?: React.ReactNode;
+}) {
+  return (
+    <Controller
+      control={control}
+      name={name}
+      rules={{
+        required: requiredMessage ?? false,
+        validate,
+      }}
+      render={({ field }) => (
+        <TextField
+          label={label}
+          value={field.value}
+          onChangeText={field.onChange}
+          placeholder={placeholder ?? label}
+          keyboardType={keyboardType}
+          multiline={multiline}
+          numberOfLines={multiline ? 3 : undefined}
+          prefix={prefix}
+          style={tabular ? tabularNums : undefined}
+          error={error}
+        />
+      )}
+    />
+  );
+}
+
 export default function ProductFormScreen() {
   const c = Colors[useColorScheme()];
+  const { t } = useLanguage();
   const router = useRouter();
-  const { id, customerId } = useLocalSearchParams<{ id?: string; customerId?: string }>();
+  const { showToast } = useToast();
+  const { id, customerId, stockItemId } = useLocalSearchParams<{
+    id?: string;
+    customerId?: string;
+    stockItemId?: string;
+  }>();
   const existingId = id ? Number(id) : undefined;
   const linkedCustomerId = customerId ? Number(customerId) : undefined;
-  const [loaded, setLoaded] = useState(!existingId && !linkedCustomerId);
+  const preselectedStockId = stockItemId ? Number(stockItemId) : undefined;
+  const isEdit = existingId !== undefined;
+  const isValidEditId = !isEdit || (Number.isInteger(existingId) && existingId > 0);
+
+  const [loaded, setLoaded] = useState(false);
+  const [notFound, setNotFound] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [stockItems, setStockItems] = useState<StockListItem[]>([]);
   const [selectedStockId, setSelectedStockId] = useState<number | null>(null);
-  const { control, handleSubmit, setValue, reset, formState: { errors } } = useForm<FormValues>({
-    defaultValues: {
-      productName: '',
-      modelNumber: '',
-      serialNumber: '',
-      purchaseDate: todayIsoDate(),
-      salePrice: '',
-      nextFollowUpDate: '',
-      productNote: '',
-      customerName: '',
-      customerPhone: '',
-      customerAddress: '',
-      guarantorName: '',
-      guarantorMobile: '',
-      guarantorAddress: '',
-      guarantorVillage: '',
-    },
-  });
 
-  useEffect(() => {
-    getAvailableStockItems().then(setStockItems);
-  }, []);
+  const {
+    control,
+    handleSubmit,
+    setValue,
+    reset,
+    formState: { errors },
+  } = useForm<FormValues>({ defaultValues: EMPTY_VALUES });
 
-  useEffect(() => {
-    if (!existingId) return;
-    getProductById(existingId).then((item) => {
-      if (!item) return;
-      reset({
-        productName: item.productName,
-        modelNumber: item.modelNumber,
-        serialNumber: item.serialNumber,
-        purchaseDate: item.purchaseDate,
-        salePrice: String(item.salePrice),
-        nextFollowUpDate: item.nextFollowUpDate ?? '',
-        productNote: item.productNote ?? '',
-        customerName: item.customerName,
-        customerPhone: item.primaryMobile,
-        customerAddress: item.customerAddress ?? '',
-        guarantorName: item.guarantorName ?? '',
-        guarantorMobile: item.guarantorMobile ?? '',
-        guarantorAddress: item.guarantorAddress ?? '',
-        guarantorVillage: item.guarantorVillage ?? '',
-      });
-      setSelectedStockId(item.stockItemId);
-      setLoaded(true);
-    });
-  }, [existingId, reset]);
+  const loadInitialData = useCallback(async () => {
+    setLoadError(null);
+    setNotFound(false);
+    try {
+      const availableStock = await getAvailableStockItems();
+      setStockItems(availableStock);
 
-  useEffect(() => {
-    if (existingId || !linkedCustomerId) return;
-    getCustomerById(linkedCustomerId).then((customer) => {
-      if (customer) {
+      if (isEdit) {
+        if (!isValidEditId || !existingId) {
+          setNotFound(true);
+          setLoaded(true);
+          return;
+        }
+        const item = await getProductById(existingId);
+        if (!item) {
+          setNotFound(true);
+          setLoaded(true);
+          return;
+        }
         reset({
-          productName: '',
-          modelNumber: '',
-          serialNumber: '',
-          purchaseDate: todayIsoDate(),
-          salePrice: '',
-          nextFollowUpDate: '',
-          productNote: '',
-          customerName: customer.name,
-          customerPhone: customer.primaryMobile,
-          customerAddress: customer.address ?? '',
-          guarantorName: '',
-          guarantorMobile: '',
-          guarantorAddress: '',
-          guarantorVillage: '',
+          productName: item.productName,
+          modelNumber: item.modelNumber,
+          serialNumber: item.serialNumber,
+          purchaseDate: item.purchaseDate,
+          salePrice: String(item.salePrice),
+          nextFollowUpDate: item.nextFollowUpDate ?? '',
+          productNote: item.productNote ?? '',
+          customerName: item.customerName,
+          customerPhone: item.primaryMobile,
+          customerAddress: item.customerAddress ?? '',
+          guarantorName: item.guarantorName ?? '',
+          guarantorMobile: item.guarantorMobile ?? '',
+          guarantorAddress: item.guarantorAddress ?? '',
+          guarantorVillage: item.guarantorVillage ?? '',
         });
+        setSelectedStockId(item.stockItemId);
+        setLoaded(true);
+        return;
       }
-      setLoaded(true);
-    });
-  }, [existingId, linkedCustomerId, reset]);
 
-  const pickStock = (item: StockListItem) => {
+      let nextValues: FormValues = { ...EMPTY_VALUES, purchaseDate: todayDateKey() };
+
+      if (linkedCustomerId && Number.isInteger(linkedCustomerId) && linkedCustomerId > 0) {
+        const customer = await getCustomerById(linkedCustomerId);
+        if (customer) {
+          nextValues = {
+            ...nextValues,
+            customerName: customer.name,
+            customerPhone: customer.primaryMobile,
+            customerAddress: customer.address ?? '',
+          };
+        }
+      }
+
+      if (preselectedStockId && Number.isInteger(preselectedStockId) && preselectedStockId > 0) {
+        const stock = await getStockItemById(preselectedStockId);
+        if (stock && stock.status === 'In Stock') {
+          setSelectedStockId(stock.id);
+          nextValues = {
+            ...nextValues,
+            productName: stock.itemName,
+            modelNumber: stock.modelNumber,
+            serialNumber: stock.serialNumber,
+          };
+        }
+      }
+
+      reset(nextValues);
+      setLoaded(true);
+    } catch (err) {
+      console.warn('Failed to load product form:', err);
+      setLoadError(t('loadFailed'));
+      setLoaded(true);
+    }
+  }, [isEdit, isValidEditId, existingId, linkedCustomerId, preselectedStockId, reset, t]);
+
+  useEffect(() => {
+    void loadInitialData();
+  }, [loadInitialData]);
+
+  const handleGoBack = () => {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/sales');
+    }
+  };
+
+  const toggleStock = (item: StockListItem) => {
+    if (selectedStockId === item.id) {
+      setSelectedStockId(null);
+      return;
+    }
     setSelectedStockId(item.id);
     setValue('productName', item.itemName);
     setValue('modelNumber', item.modelNumber);
@@ -123,156 +246,291 @@ export default function ProductFormScreen() {
   };
 
   const onSubmit = async (values: FormValues) => {
-    const duplicate = await findDuplicateProductSerial(values.serialNumber, existingId);
-    if (duplicate) {
-      Alert.alert('Duplicate serial number', `${duplicate.productName} already uses this serial number.`);
+    if (isSubmitting) return;
+    const price = parsePositiveNumber(values.salePrice);
+    if (price === null) {
+      showToast({ message: t('errorEnterSalePrice'), tone: 'danger' });
       return;
     }
-    await saveProduct({
-      id: existingId,
-      productName: values.productName,
-      modelNumber: values.modelNumber,
-      serialNumber: values.serialNumber,
-      purchaseDate: values.purchaseDate,
-      salePrice: Number(values.salePrice),
-      nextFollowUpDate: values.nextFollowUpDate || undefined,
-      productNote: values.productNote || undefined,
-      customerId: linkedCustomerId,
-      customerName: values.customerName,
-      customerPhone: values.customerPhone,
-      customerAddress: values.customerAddress || undefined,
-      guarantorName: values.guarantorName || undefined,
-      guarantorMobile: values.guarantorMobile || undefined,
-      guarantorAddress: values.guarantorAddress || undefined,
-      guarantorVillage: values.guarantorVillage || undefined,
-      stockItemId: selectedStockId,
-    });
-    router.back();
+
+    setIsSubmitting(true);
+    try {
+      const duplicate = await findDuplicateProductSerial(values.serialNumber, existingId);
+      if (duplicate) {
+        showToast({
+          message: `${t('duplicateSerialTitle')}: ${t('duplicateSerialMessage', { name: duplicate.productName })}`,
+          tone: 'danger',
+        });
+        return;
+      }
+
+      await saveProduct({
+        id: existingId,
+        productName: values.productName,
+        modelNumber: values.modelNumber,
+        serialNumber: values.serialNumber,
+        purchaseDate: values.purchaseDate.trim() || todayDateKey(),
+        salePrice: price,
+        nextFollowUpDate: values.nextFollowUpDate || undefined,
+        productNote: values.productNote || undefined,
+        customerId: linkedCustomerId,
+        customerName: values.customerName,
+        customerPhone: values.customerPhone,
+        customerAddress: values.customerAddress || undefined,
+        guarantorName: values.guarantorName || undefined,
+        guarantorMobile: values.guarantorMobile || undefined,
+        guarantorAddress: values.guarantorAddress || undefined,
+        guarantorVillage: values.guarantorVillage || undefined,
+        stockItemId: selectedStockId,
+      });
+      handleGoBack();
+    } catch (err) {
+      console.warn('Failed to save product:', err);
+      const code = err instanceof Error ? err.message : '';
+      if (code === 'stock_already_sold') {
+        showToast({ message: t('stockAlreadySold'), tone: 'danger' });
+      } else if (code === 'stock_not_found') {
+        showToast({ message: t('stockNotFound'), tone: 'danger' });
+      } else {
+        showToast({ message: t('saveFailed'), tone: 'danger' });
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
-  if (!loaded) return <View style={[styles.container, { backgroundColor: c.background }]} />;
+  if (!loaded) {
+    return (
+      <View style={[styles.container, { backgroundColor: c.bg }]}>
+        <Stack.Screen options={{ title: isEdit ? t('editProductTitle') : t('addProductTitle') }} />
+        <LoadingState message={t('loading')} />
+      </View>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <View style={[styles.container, { backgroundColor: c.bg }]}>
+        <Stack.Screen options={{ title: isEdit ? t('editProductTitle') : t('addProductTitle') }} />
+        <View style={styles.centeredWrap}>
+          <ErrorBanner message={loadError} retryLabel={t('retry')} onRetry={() => void loadInitialData()} />
+        </View>
+      </View>
+    );
+  }
+
+  if (notFound) {
+    return (
+      <View style={[styles.container, { backgroundColor: c.bg }]}>
+        <Stack.Screen options={{ title: t('editProductTitle') }} />
+        <EmptyState
+          icon="cube-outline"
+          title={t('noProductsFound')}
+          actionLabel={t('goToHomeScreen')}
+          onAction={handleGoBack}
+        />
+      </View>
+    );
+  }
 
   return (
-    <KeyboardAvoidingView style={[styles.container, { backgroundColor: c.background }]} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-      <Stack.Screen options={{ title: existingId ? 'Edit product sale' : 'Add product sale' }} />
+    <KeyboardAvoidingView
+      style={[styles.container, { backgroundColor: c.bg }]}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+    >
+      <Stack.Screen options={{ title: isEdit ? t('editProductTitle') : t('addProductTitle') }} />
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-        {stockItems.length > 0 && !existingId ? (
-          <View style={styles.field}>
-            <Text style={[styles.label, { color: c.textSecondary }]}>Link stock item</Text>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.stockPicker}>
+        {!isEdit && stockItems.length > 0 ? (
+          <SectionCard title={t('linkStockItem')} padded contentStyle={styles.stockSection}>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.stockRow}>
               {stockItems.map((item) => {
                 const selected = selectedStockId === item.id;
                 return (
-                  <Pressable
+                  <Chip
                     key={item.id}
-                    onPress={() => pickStock(item)}
-                    style={[styles.stockPill, { backgroundColor: selected ? c.accentBg : c.surface, borderColor: selected ? c.accent : c.border }]}
-                  >
-                    <Text style={{ color: selected ? c.accent : c.text, fontSize: 13, fontWeight: '600' }}>{item.itemName}</Text>
-                    <Text style={{ color: c.textMuted, fontSize: 12 }}>{item.serialNumber}</Text>
-                  </Pressable>
+                    label={`${item.itemName} · ${item.serialNumber}`}
+                    selected={selected}
+                    onPress={() => toggleStock(item)}
+                  />
                 );
               })}
             </ScrollView>
-          </View>
+            {selectedStockId === null ? (
+              <Text style={[styles.helperText, { color: c.textMuted }]}>{t('noStockLinked')}</Text>
+            ) : null}
+          </SectionCard>
         ) : null}
 
-        <Field label="Product name" name="productName" control={control} error={errors.productName?.message} required />
-        <Field label="Model number" name="modelNumber" control={control} error={errors.modelNumber?.message} required />
-        <Field label="Serial number" name="serialNumber" control={control} error={errors.serialNumber?.message} required />
-        <Field label="Purchase date" name="purchaseDate" control={control} error={errors.purchaseDate?.message} required />
-        <Field label="Sale price" name="salePrice" control={control} error={errors.salePrice?.message} required keyboardType="decimal-pad" />
-        <Field label="Next follow-up date" name="nextFollowUpDate" control={control} error={errors.nextFollowUpDate?.message} />
-        <Field label="Product note" name="productNote" control={control} error={errors.productNote?.message} multiline />
-        <Field label="Customer name" name="customerName" control={control} error={errors.customerName?.message} required />
-        <Field
-          label="Customer phone"
-          name="customerPhone"
-          control={control}
-          error={errors.customerPhone?.message}
-          required
-          keyboardType="phone-pad"
-          validate={(value) => isValidMobile(value) || 'Enter a valid mobile number'}
+        <SectionCard title={t('productDetailsTitle')} padded contentStyle={styles.cardBody}>
+          <FormField
+            control={control}
+            name="productName"
+            label={t('productName')}
+            placeholder={t('productNamePlaceholder')}
+            error={errors.productName?.message}
+            requiredMessage={t('errorEnterProductName')}
+          />
+          <FormField
+            control={control}
+            name="modelNumber"
+            label={t('modelNumber')}
+            placeholder={t('modelNumberPlaceholder')}
+            error={errors.modelNumber?.message}
+            requiredMessage={t('errorEnterModelNumber')}
+            tabular
+          />
+          <FormField
+            control={control}
+            name="serialNumber"
+            label={t('serialNumber')}
+            placeholder={t('serialNumberPlaceholder')}
+            error={errors.serialNumber?.message}
+            requiredMessage={t('errorEnterSerialNumber')}
+            tabular
+          />
+          <Controller
+            control={control}
+            name="purchaseDate"
+            render={({ field }) => (
+              <View style={styles.sinceRow}>
+                <View style={styles.flexOne}>
+                  <TextField
+                    label={t('purchaseDate')}
+                    value={field.value}
+                    onChangeText={field.onChange}
+                    placeholder="YYYY-MM-DD"
+                    style={tabularNums}
+                  />
+                </View>
+                <Button
+                  label={t('today')}
+                  variant="outline"
+                  size="md"
+                  onPress={() => field.onChange(todayDateKey())}
+                />
+              </View>
+            )}
+          />
+          <FormField
+            control={control}
+            name="salePrice"
+            label={t('salePrice')}
+            placeholder={t('salePricePlaceholder')}
+            error={errors.salePrice?.message}
+            keyboardType="decimal-pad"
+            prefix={<Text style={{ color: c.textMuted }}>₹</Text>}
+            tabular
+            validate={(value) => parsePositiveNumber(value) !== null || t('errorEnterSalePrice')}
+          />
+          <FormField
+            control={control}
+            name="nextFollowUpDate"
+            label={t('nextFollowUpDate')}
+            placeholder="YYYY-MM-DD"
+            tabular
+          />
+          <FormField
+            control={control}
+            name="productNote"
+            label={t('productNote')}
+            placeholder={t('productNotePlaceholder')}
+            multiline
+          />
+        </SectionCard>
+
+        <SectionCard title={t('stackTitleCustomerDetail')} padded contentStyle={styles.cardBody}>
+          <FormField
+            control={control}
+            name="customerName"
+            label={t('name')}
+            placeholder={t('fullNamePlaceholder')}
+            error={errors.customerName?.message}
+            requiredMessage={t('errorEnterName')}
+          />
+          <FormField
+            control={control}
+            name="customerPhone"
+            label={t('primaryMobile')}
+            placeholder={t('tenDigitPlaceholder')}
+            error={errors.customerPhone?.message}
+            keyboardType="phone-pad"
+            tabular
+            validate={(value) => isValidMobile(value) || t('errorValidMobile')}
+          />
+          <FormField
+            control={control}
+            name="customerAddress"
+            label={t('address')}
+            placeholder={t('addressPlaceholder')}
+            multiline
+          />
+        </SectionCard>
+
+        <SectionCard title={t('guarantorSection')} padded contentStyle={styles.cardBody}>
+          <FormField
+            control={control}
+            name="guarantorName"
+            label={t('guarantorName')}
+            placeholder={t('fullNamePlaceholder')}
+          />
+          <FormField
+            control={control}
+            name="guarantorMobile"
+            label={t('guarantorMobile')}
+            placeholder={t('tenDigitPlaceholder')}
+            error={errors.guarantorMobile?.message}
+            keyboardType="phone-pad"
+            tabular
+            validate={(value) => !value.trim() || isValidMobile(value) || t('errorValidMobile')}
+          />
+          <FormField
+            control={control}
+            name="guarantorVillage"
+            label={t('guarantorVillage')}
+            placeholder={t('locationNamePlaceholder')}
+          />
+          <FormField
+            control={control}
+            name="guarantorAddress"
+            label={t('guarantorAddress')}
+            placeholder={t('addressPlaceholder')}
+            multiline
+          />
+        </SectionCard>
+
+        <Button
+          label={t('saveProduct')}
+          variant="primary"
+          size="lg"
+          fullWidth
+          loading={isSubmitting}
+          disabled={isSubmitting}
+          onPress={handleSubmit(onSubmit)}
         />
-        <Field label="Customer address" name="customerAddress" control={control} error={errors.customerAddress?.message} multiline />
-        <Text style={[styles.sectionLabel, { color: c.textMuted }]}>Jamin giri / guarantor</Text>
-        <Field label="Guarantor name" name="guarantorName" control={control} error={errors.guarantorName?.message} />
-        <Field
-          label="Guarantor mobile"
-          name="guarantorMobile"
-          control={control}
-          error={errors.guarantorMobile?.message}
-          keyboardType="phone-pad"
-          validate={(value) => !value || isValidMobile(value) || 'Enter a valid mobile number'}
-        />
-        <Field label="Guarantor address" name="guarantorAddress" control={control} error={errors.guarantorAddress?.message} multiline />
-        <Field label="Guarantor village" name="guarantorVillage" control={control} error={errors.guarantorVillage?.message} />
-        <Pressable onPress={handleSubmit(onSubmit)} style={[styles.saveBtn, { backgroundColor: c.accentBg, borderColor: c.accent }]}>
-          <Text style={{ color: c.accent, fontSize: 16, fontWeight: '600' }}>Save product sale</Text>
-        </Pressable>
       </ScrollView>
     </KeyboardAvoidingView>
   );
 }
 
-function Field({
-  label,
-  name,
-  control,
-  error,
-  required,
-  keyboardType = 'default',
-  multiline,
-  validate,
-}: {
-  label: string;
-  name: keyof FormValues;
-  control: any;
-  error?: string;
-  required?: boolean;
-  keyboardType?: 'default' | 'decimal-pad' | 'phone-pad';
-  multiline?: boolean;
-  validate?: (value: string) => true | string;
-}) {
-  const c = Colors[useColorScheme()];
-  return (
-    <View style={styles.field}>
-      <Text style={[styles.label, { color: c.textSecondary }]}>{label}</Text>
-      <Controller
-        control={control}
-        name={name}
-        rules={{ required: required ? `Enter ${label.toLowerCase()}` : false, validate }}
-        render={({ field }) => (
-          <TextInput
-            value={field.value}
-            onChangeText={field.onChange}
-            keyboardType={keyboardType}
-            multiline={multiline}
-            placeholder={label}
-            placeholderTextColor={c.textMuted}
-            style={[
-              styles.input,
-              multiline ? styles.notesInput : null,
-              { color: c.text, borderColor: c.border, backgroundColor: c.surface },
-            ]}
-          />
-        )}
-      />
-      {error ? <Text style={[styles.error, { color: c.danger }]}>{error}</Text> : null}
-    </View>
-  );
-}
-
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  content: { padding: 16, gap: 16, paddingBottom: 40 },
-  field: { gap: 6 },
-  label: { fontSize: 12 },
-  input: { height: 44, borderWidth: 1, borderRadius: 8, paddingHorizontal: 12, fontSize: 15 },
-  notesInput: { height: 78, textAlignVertical: 'top', paddingTop: 10 },
-  error: { fontSize: 12 },
-  stockPicker: { gap: 8 },
-  stockPill: { borderWidth: 1, borderRadius: 8, paddingVertical: 8, paddingHorizontal: 12, gap: 3 },
-  sectionLabel: { fontSize: 12, textTransform: 'uppercase', marginTop: 4 },
-  saveBtn: { height: 48, borderRadius: 8, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  centeredWrap: { padding: spacing.lg, maxWidth: 600, width: '100%', alignSelf: 'center' },
+  content: {
+    padding: spacing.lg,
+    gap: spacing.lg,
+    paddingBottom: spacing['3xl'],
+    maxWidth: 600,
+    width: '100%',
+    alignSelf: 'center',
+  },
+  cardBody: { gap: spacing.lg },
+  stockSection: { gap: spacing.sm },
+  stockRow: { gap: spacing.sm },
+  helperText: { ...typography.caption },
+  flexOne: { flex: 1 },
+  sinceRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: spacing.sm,
+  },
 });

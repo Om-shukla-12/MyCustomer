@@ -1,12 +1,33 @@
-import { useCallback, useState } from 'react';
-import { Alert, Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
-import { Stack, useFocusEffect, useLocalSearchParams, useRouter, type Href } from 'expo-router';
+import { useCallback, useRef, useState } from 'react';
+import { RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { eq } from 'drizzle-orm';
 
 import Colors from '@/constants/Colors';
+import { spacing, tabularNums, typography } from '@/constants/theme';
 import { useColorScheme } from '@/components/useColorScheme';
 import { CallButton } from '@/components/CallButton';
-import { formatPhoneDisplay, toWhatsAppNumber } from '@/lib/phone';
+import {
+  Button,
+  DetailHeader,
+  EmptyState,
+  ErrorBanner,
+  IconButton,
+  InfoRow,
+  ListRow,
+  LoadingState,
+  SectionCard,
+  StatusBadge,
+  TextField,
+  useToast,
+} from '@/components/ui';
+import { formatINR } from '@/components/utils/formatCurrency';
+import { useLanguage } from '@/contexts/LanguageContext';
+import { db } from '@/db/client';
+import { products, stockItems } from '@/db/schema';
+import { useConfirmDeleteWithUndo } from '@/hooks/useConfirmDeleteWithUndo';
+import { formatDateTimeDisplay, todayDateKey } from '@/lib/date';
+import { formatPhoneDisplay, openSmsUrl, openWhatsApp } from '@/lib/phone';
 import {
   deleteProductPayment,
   getFollowUpHistory,
@@ -19,253 +40,548 @@ import {
   type ProductDetail,
 } from '@/lib/salesQueries';
 
+function formatAmountOnly(amount: number): string {
+  return formatINR(Math.abs(amount)).replace(/^₹/, '');
+}
+
+async function restoreProductById(id: number): Promise<void> {
+  const now = new Date().toISOString();
+  db.transaction((tx) => {
+    const existing = tx
+      .select({ stockItemId: products.stockItemId })
+      .from(products)
+      .where(eq(products.id, id))
+      .get();
+    if (!existing) return;
+    tx.update(products).set({ isDeleted: false, updatedAt: now }).where(eq(products.id, id)).run();
+    if (existing.stockItemId != null) {
+      tx.update(stockItems)
+        .set({ status: 'Sold', updatedAt: now })
+        .where(eq(stockItems.id, existing.stockItemId))
+        .run();
+    }
+  });
+}
+
 export default function ProductDetailScreen() {
   const c = Colors[useColorScheme()];
+  const { t, lang } = useLanguage();
   const router = useRouter();
+  const { showToast } = useToast();
+  const { confirmDelete } = useConfirmDeleteWithUndo(showToast);
   const { id } = useLocalSearchParams<{ id: string }>();
   const productId = Number(id);
+  const isValidId = Number.isInteger(productId) && productId > 0;
+
   const [item, setItem] = useState<ProductDetail | null>(null);
   const [payments, setPayments] = useState<PaymentEntry[]>([]);
   const [history, setHistory] = useState<FollowUpEntry[]>([]);
   const [newFollowUpDate, setNewFollowUpDate] = useState('');
   const [newNote, setNewNote] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [savingFollowUp, setSavingFollowUp] = useState(false);
+  const reqIdRef = useRef(0);
 
-  const refresh = useCallback(() => {
-    if (Number.isNaN(productId)) return;
-    getProductById(productId).then((product) => {
-      setItem(product);
-      setNewFollowUpDate(product?.nextFollowUpDate ?? '');
-    });
-    getProductPayments(productId).then(setPayments);
-    getFollowUpHistory(productId).then(setHistory);
-  }, [productId]);
+  const loadData = useCallback(
+    async (isRefresh = false) => {
+      if (!isValidId) {
+        setItem(null);
+        setLoading(false);
+        setRefreshing(false);
+        return;
+      }
+      const reqId = ++reqIdRef.current;
+      if (isRefresh) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
+      setError(null);
+      try {
+        const [product, paymentRows, historyRows] = await Promise.all([
+          getProductById(productId),
+          getProductPayments(productId),
+          getFollowUpHistory(productId),
+        ]);
+        if (reqId !== reqIdRef.current) return;
+        setItem(product);
+        setPayments(paymentRows);
+        setHistory(historyRows);
+        setNewFollowUpDate(product?.nextFollowUpDate ?? '');
+      } catch (err) {
+        if (reqId !== reqIdRef.current) return;
+        console.warn('Failed to load product detail:', err);
+        setError(t('loadFailed'));
+      } finally {
+        if (reqId === reqIdRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [productId, isValidId, t]
+  );
 
-  useFocusEffect(refresh);
+  useFocusEffect(
+    useCallback(() => {
+      void loadData(false);
+      return () => {
+        reqIdRef.current += 1;
+      };
+    }, [loadData])
+  );
+
+  const handleGoBack = () => {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/sales');
+    }
+  };
 
   const handleDelete = () => {
     if (!item) return;
-    Alert.alert('Delete product sale?', `${item.productName} will be removed from sales.`, [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Delete', style: 'destructive', onPress: async () => { await softDeleteProduct(productId); router.back(); } },
-    ]);
+    confirmDelete({
+      title: t('deleteProductConfirmTitle'),
+      message: t('deleteProductConfirmMessage', { name: item.productName }),
+      confirmLabel: t('delete'),
+      cancelLabel: t('cancel'),
+      deletedMessage: t('productDeleted'),
+      undoLabel: t('undo'),
+      okLabel: t('ok'),
+      onDelete: async () => {
+        await softDeleteProduct(productId);
+        setTimeout(() => handleGoBack(), 0);
+      },
+      onUndo: () => restoreProductById(productId),
+      onError: () => {
+        showToast({ message: t('actionFailed'), tone: 'danger' });
+      },
+    });
   };
 
   const handleDeletePayment = (paymentId: number) => {
-    Alert.alert('Delete payment?', 'This will remove the payment from history.', [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Delete', style: 'destructive', onPress: async () => { await deleteProductPayment(paymentId); refresh(); } },
-    ]);
+    confirmDelete({
+      title: t('deletePaymentConfirmTitle'),
+      message: t('deletePaymentConfirmMessage'),
+      confirmLabel: t('delete'),
+      cancelLabel: t('cancel'),
+      deletedMessage: t('paymentDeleted'),
+      okLabel: t('ok'),
+      onDelete: async () => {
+        await deleteProductPayment(paymentId);
+        await loadData(true);
+      },
+      onError: () => {
+        showToast({ message: t('actionFailed'), tone: 'danger' });
+      },
+    });
   };
 
   const handleReschedule = async () => {
-    await rescheduleFollowUp(productId, newFollowUpDate, newNote || undefined);
-    setNewNote('');
-    refresh();
+    if (savingFollowUp) return;
+    setSavingFollowUp(true);
+    try {
+      await rescheduleFollowUp(productId, newFollowUpDate.trim(), newNote.trim() || undefined);
+      setNewNote('');
+      await loadData(true);
+    } catch (err) {
+      console.warn('Failed to reschedule follow-up:', err);
+      showToast({ message: t('saveFailed'), tone: 'danger' });
+    } finally {
+      setSavingFollowUp(false);
+    }
   };
 
-  if (!item) return <View style={[styles.container, { backgroundColor: c.background }]} />;
+  if (loading && !item) {
+    return (
+      <View style={[styles.container, { backgroundColor: c.bg }]}>
+        <Stack.Screen options={{ title: t('stackTitleProductDetail') }} />
+        <LoadingState message={t('loading')} />
+      </View>
+    );
+  }
+
+  if (error && !item) {
+    return (
+      <View style={[styles.container, { backgroundColor: c.bg }]}>
+        <Stack.Screen options={{ title: t('stackTitleProductDetail') }} />
+        <View style={styles.centeredWrap}>
+          <ErrorBanner message={error} retryLabel={t('retry')} onRetry={() => void loadData(false)} />
+        </View>
+      </View>
+    );
+  }
+
+  if (!item) {
+    return (
+      <View style={[styles.container, { backgroundColor: c.bg }]}>
+        <Stack.Screen options={{ title: t('stackTitleProductDetail') }} />
+        <EmptyState
+          icon="cube-outline"
+          title={t('noProductsFound')}
+          actionLabel={t('goToHomeScreen')}
+          onAction={handleGoBack}
+        />
+      </View>
+    );
+  }
 
   const paid = item.paid;
   const remaining = Math.max(item.salePrice - paid, 0);
-  const reminderText = `Hello ${item.customerName}, reminder for ${item.productName}. Pending amount is ₹${remaining}. Please pay when possible.`;
+  const today = todayDateKey();
+  const followUpTone =
+    remaining === 0
+      ? 'success'
+      : !item.nextFollowUpDate
+        ? 'neutral'
+        : item.nextFollowUpDate < today
+          ? 'danger'
+          : item.nextFollowUpDate === today
+            ? 'warning'
+            : 'accent';
+  const followUpLabel =
+    remaining === 0
+      ? t('fullyPaid')
+      : !item.nextFollowUpDate
+        ? t('noFollowUpScheduled')
+        : item.nextFollowUpDate < today
+          ? t('followUpOverdue')
+          : item.nextFollowUpDate === today
+            ? t('followUpToday')
+            : t('followUpUpcoming');
 
-  const openWhatsAppReminder = () => {
-    Linking.openURL(`https://wa.me/${toWhatsAppNumber(item.primaryMobile)}?text=${encodeURIComponent(reminderText)}`);
+  const reminderText = t('paymentReminderMessage', {
+    due: formatAmountOnly(remaining),
+    product: item.productName,
+    serial: item.serialNumber,
+  });
+
+  const handleWhatsAppReminder = async () => {
+    await openWhatsApp(item.primaryMobile, reminderText, {
+      title: t('cannotOpenWhatsApp'),
+      message: t('whatsappUnavailable'),
+    });
   };
 
-  const openSmsReminder = () => {
-    Linking.openURL(`sms:${item.primaryMobile}?body=${encodeURIComponent(reminderText)}`);
+  const handleSmsReminder = async () => {
+    await openSmsUrl(item.primaryMobile, reminderText, {
+      title: t('cannotOpenSms'),
+      message: t('smsUnavailable'),
+    });
   };
+
+  const locale = lang === 'gu' ? 'gu-IN' : 'en-IN';
+  const hasGuarantor = Boolean(
+    item.guarantorName || item.guarantorMobile || item.guarantorAddress || item.guarantorVillage
+  );
 
   return (
-    <ScrollView style={[styles.container, { backgroundColor: c.background }]}>
+    <ScrollView
+      style={[styles.container, { backgroundColor: c.bg }]}
+      contentContainerStyle={styles.scrollContent}
+      refreshControl={
+        <RefreshControl
+          refreshing={refreshing}
+          onRefresh={() => void loadData(true)}
+          tintColor={c.accent}
+          colors={[c.accent]}
+        />
+      }
+    >
       <Stack.Screen
         options={{
           title: item.productName,
           headerRight: () => (
             <View style={styles.headerActions}>
-              <Pressable onPress={() => router.push({ pathname: '/product/form', params: { id: String(productId) } } as unknown as Href)}>
-                <Ionicons name="create-outline" size={22} color={c.text} />
-              </Pressable>
-              <Pressable onPress={handleDelete}>
-                <Ionicons name="trash-outline" size={22} color={c.danger} />
-              </Pressable>
+              <IconButton
+                icon="create-outline"
+                visualSize={36}
+                size={21}
+                accessibilityLabel={t('editProductTitle')}
+                onPress={() => router.push({ pathname: '/product/form', params: { id: String(productId) } })}
+              />
+              <IconButton
+                icon="trash-outline"
+                tone="danger"
+                visualSize={36}
+                size={21}
+                accessibilityLabel={t('delete')}
+                onPress={handleDelete}
+              />
             </View>
           ),
         }}
       />
 
-      <View style={styles.header}>
-        <View style={[styles.icon, { backgroundColor: c.accentBg }]}>
-          <Ionicons name="cube-outline" size={28} color={c.accent} />
-        </View>
-        <Text style={[styles.name, { color: c.text }]}>{item.productName}</Text>
-        <Text style={[styles.meta, { color: c.textSecondary }]}>{item.modelNumber} · {item.serialNumber}</Text>
-      </View>
-
-      <View style={[styles.section, { borderTopColor: c.border }]}>
-        <View style={styles.primaryRow}>
-          <View>
-            <Text style={[styles.label, { color: c.textMuted }]}>Customer</Text>
-            <Text style={[styles.value, { color: c.text }]}>{item.customerName}</Text>
-            <Text style={[styles.meta, { color: c.textSecondary }]}>{formatPhoneDisplay(item.primaryMobile)}</Text>
-          </View>
-          <CallButton phoneNumber={item.primaryMobile} size="lg" accessibilityLabel={`Call ${item.customerName}`} />
-        </View>
-        {item.customerAddress ? <Text style={[styles.notes, { color: c.textSecondary }]}>{item.customerAddress}</Text> : null}
-      </View>
-
-      <View style={[styles.section, { borderTopColor: c.border }]}>
-        <View style={styles.grid}>
-          <Info label="Purchase date" value={item.purchaseDate} />
-          <Info label="Sale price" value={`₹${item.salePrice}`} />
-          <Info label="Total paid" value={`₹${paid}`} />
-          <Info label="Remaining" value={`₹${remaining}`} />
-          {item.nextFollowUpDate ? <Info label="Next follow-up" value={item.nextFollowUpDate} /> : null}
-        </View>
-        <Pressable
-          onPress={() => router.push({ pathname: '/product/payment', params: { id: String(productId) } } as unknown as Href)}
-          style={[styles.recordBtn, { backgroundColor: c.accentBg, borderColor: c.accent }]}
-        >
-          <Text style={{ color: c.accent, fontSize: 14, fontWeight: '600' }}>Record payment</Text>
-        </Pressable>
-      </View>
-
-      {item.productNote ? (
-        <View style={[styles.section, { borderTopColor: c.border }]}>
-          <Text style={[styles.label, { color: c.textMuted }]}>Product note</Text>
-          <Text style={[styles.notes, { color: c.textSecondary }]}>{item.productNote}</Text>
-        </View>
+      {error ? (
+        <ErrorBanner message={error} retryLabel={t('retry')} onRetry={() => void loadData(false)} />
       ) : null}
 
-      {item.guarantorName || item.guarantorMobile || item.guarantorAddress || item.guarantorVillage ? (
-        <View style={[styles.section, { borderTopColor: c.border }]}>
-          <Text style={[styles.label, { color: c.textMuted }]}>Jamin giri / guarantor</Text>
-          <View style={styles.primaryRow}>
-            <View style={styles.historyText}>
-              {item.guarantorName ? <Text style={[styles.value, { color: c.text }]}>{item.guarantorName}</Text> : null}
-              {item.guarantorMobile ? (
-                <Text style={[styles.meta, { color: c.textSecondary }]}>{formatPhoneDisplay(item.guarantorMobile)}</Text>
-              ) : null}
-              {item.guarantorVillage ? (
-                <Text style={[styles.meta, { color: c.textSecondary }]}>Village: {item.guarantorVillage}</Text>
-              ) : null}
-              {item.guarantorAddress ? (
-                <Text style={[styles.notes, { color: c.textSecondary }]}>{item.guarantorAddress}</Text>
-              ) : null}
-            </View>
-            {item.guarantorMobile ? (
-              <CallButton phoneNumber={item.guarantorMobile} size="lg" accessibilityLabel={`Call ${item.guarantorName ?? 'guarantor'}`} />
-            ) : null}
-          </View>
-        </View>
-      ) : null}
+      <DetailHeader
+        title={item.productName}
+        subtitle={`${item.modelNumber} · ${item.serialNumber}`}
+        icon="cube-outline"
+        tone={remaining === 0 ? 'success' : item.nextFollowUpDate && item.nextFollowUpDate < today ? 'danger' : 'accent'}
+        badgeLabel={followUpLabel}
+        badgeTone={followUpTone}
+        actions={
+          <Button
+            label={t('addPayment')}
+            variant="primary"
+            icon="cash-outline"
+            onPress={() => router.push({ pathname: '/product/payment', params: { id: String(productId) } })}
+          />
+        }
+      />
+
+      <SectionCard title={t('stackTitleCustomerDetail')}>
+        <InfoRow
+          label={t('name')}
+          value={item.customerName}
+          subvalue={formatPhoneDisplay(item.primaryMobile)}
+          showDivider={Boolean(item.customerAddress)}
+          trailing={
+            <CallButton
+              phoneNumber={item.primaryMobile}
+              accessibilityLabel={`${t('call')} ${item.customerName}`}
+            />
+          }
+        />
+        {item.customerAddress ? (
+          <InfoRow label={t('address')} value={item.customerAddress} stacked showDivider={false} />
+        ) : null}
+      </SectionCard>
+
+      <SectionCard title={t('productDetailsTitle')}>
+        <InfoRow label={t('purchaseDate')} value={item.purchaseDate} tabular />
+        <InfoRow label={t('salePrice')} value={formatINR(item.salePrice)} tabular />
+        <InfoRow label={t('amountPaidSoFar')} value={formatINR(paid)} tabular tone="success" />
+        <InfoRow
+          label={t('amountDue')}
+          value={remaining === 0 ? t('fullyPaid') : formatINR(remaining)}
+          tabular
+          tone={remaining > 0 ? 'danger' : 'success'}
+          showDivider={Boolean(item.nextFollowUpDate)}
+        />
+        {item.nextFollowUpDate ? (
+          <InfoRow
+            label={t('nextFollowUpDate')}
+            value={item.nextFollowUpDate}
+            tabular
+            showDivider={false}
+          />
+        ) : null}
+      </SectionCard>
 
       {remaining > 0 ? (
-        <View style={[styles.section, { borderTopColor: c.border }]}>
-          <Text style={[styles.label, { color: c.textMuted }]}>Reminder</Text>
-          <View style={styles.actionRow}>
-            <Pressable onPress={openWhatsAppReminder} style={[styles.smallBtn, { backgroundColor: c.whatsappBg, borderColor: c.whatsapp }]}>
-              <Ionicons name="logo-whatsapp" size={18} color={c.whatsapp} />
-              <Text style={{ color: c.whatsapp, fontSize: 13, fontWeight: '700' }}>WhatsApp</Text>
-            </Pressable>
-            <Pressable onPress={openSmsReminder} style={[styles.smallBtn, { backgroundColor: c.surface, borderColor: c.border }]}>
-              <Ionicons name="chatbubble-outline" size={18} color={c.text} />
-              <Text style={{ color: c.text, fontSize: 13, fontWeight: '700' }}>SMS</Text>
-            </Pressable>
+        <SectionCard padded contentStyle={styles.reminderRow}>
+          <View style={styles.flexOne}>
+            <Button
+              label={t('sendWhatsAppReminder')}
+              variant="secondary"
+              icon="logo-whatsapp"
+              fullWidth
+              onPress={() => void handleWhatsAppReminder()}
+            />
           </View>
-        </View>
+          <View style={styles.flexOne}>
+            <Button
+              label={t('sendSmsReminder')}
+              variant="outline"
+              icon="chatbubble-outline"
+              fullWidth
+              onPress={() => void handleSmsReminder()}
+            />
+          </View>
+        </SectionCard>
       ) : null}
 
-      <View style={[styles.section, { borderTopColor: c.border }]}>
-        <Text style={[styles.label, { color: c.textMuted }]}>Reschedule follow-up / add note</Text>
-        <TextInput
-          value={newFollowUpDate}
-          onChangeText={setNewFollowUpDate}
-          placeholder="YYYY-MM-DD"
-          placeholderTextColor={c.textMuted}
-          style={[styles.input, { color: c.text, borderColor: c.border, backgroundColor: c.surface }]}
-        />
-        <TextInput
+      {item.productNote ? (
+        <SectionCard title={t('productNote')}>
+          <InfoRow label={t('productNote')} value={item.productNote} stacked showDivider={false} />
+        </SectionCard>
+      ) : null}
+
+      {hasGuarantor ? (
+        <SectionCard title={t('guarantorSection')}>
+          {item.guarantorName ? (
+            <InfoRow
+              label={t('guarantorName')}
+              value={item.guarantorName}
+              subvalue={item.guarantorMobile ? formatPhoneDisplay(item.guarantorMobile) : null}
+              showDivider={Boolean(item.guarantorVillage || item.guarantorAddress)}
+              trailing={
+                item.guarantorMobile ? (
+                  <CallButton
+                    phoneNumber={item.guarantorMobile}
+                    accessibilityLabel={`${t('call')} ${item.guarantorName}`}
+                  />
+                ) : undefined
+              }
+            />
+          ) : item.guarantorMobile ? (
+            <InfoRow
+              label={t('guarantorMobile')}
+              value={formatPhoneDisplay(item.guarantorMobile)}
+              tabular
+              showDivider={Boolean(item.guarantorVillage || item.guarantorAddress)}
+              trailing={
+                <CallButton
+                  phoneNumber={item.guarantorMobile}
+                  accessibilityLabel={`${t('call')} ${t('guarantorMobile')}`}
+                />
+              }
+            />
+          ) : null}
+          {item.guarantorVillage ? (
+            <InfoRow
+              label={t('guarantorVillage')}
+              value={item.guarantorVillage}
+              showDivider={Boolean(item.guarantorAddress)}
+            />
+          ) : null}
+          {item.guarantorAddress ? (
+            <InfoRow
+              label={t('guarantorAddress')}
+              value={item.guarantorAddress}
+              stacked
+              showDivider={false}
+            />
+          ) : null}
+        </SectionCard>
+      ) : null}
+
+      <SectionCard title={t('rescheduleFollowUp')} padded contentStyle={styles.cardBody}>
+        <View style={styles.sinceRow}>
+          <View style={styles.flexOne}>
+            <TextField
+              label={t('nextFollowUpDate')}
+              value={newFollowUpDate}
+              onChangeText={setNewFollowUpDate}
+              placeholder="YYYY-MM-DD"
+              style={tabularNums}
+            />
+          </View>
+          <Button
+            label={t('today')}
+            variant="outline"
+            size="md"
+            onPress={() => setNewFollowUpDate(todayDateKey())}
+          />
+        </View>
+        <TextField
+          label={t('notes')}
           value={newNote}
           onChangeText={setNewNote}
-          placeholder="Note"
-          placeholderTextColor={c.textMuted}
+          placeholder={t('followUpNotePlaceholder')}
           multiline
-          style={[styles.input, styles.notesInput, { color: c.text, borderColor: c.border, backgroundColor: c.surface }]}
+          numberOfLines={3}
         />
-        <Pressable onPress={handleReschedule} style={[styles.recordBtn, { backgroundColor: c.accentBg, borderColor: c.accent }]}>
-          <Text style={{ color: c.accent, fontSize: 14, fontWeight: '600' }}>Save follow-up</Text>
-        </Pressable>
-      </View>
+        <Button
+          label={t('rescheduleFollowUp')}
+          variant="secondary"
+          icon="calendar-outline"
+          fullWidth
+          loading={savingFollowUp}
+          disabled={savingFollowUp}
+          onPress={() => void handleReschedule()}
+        />
+      </SectionCard>
 
-      <View style={[styles.section, { borderTopColor: c.border }]}>
-        <Text style={[styles.label, { color: c.textMuted }]}>Payment history</Text>
+      <SectionCard
+        title={t('paymentHistory')}
+        trailing={
+          payments.length > 0 ? <StatusBadge label={String(payments.length)} numeric /> : undefined
+        }
+      >
         {payments.length === 0 ? (
-          <Text style={[styles.notes, { color: c.textSecondary }]}>No payments recorded yet.</Text>
-        ) : payments.map((payment) => (
-          <View key={payment.id} style={styles.historyRow}>
-            <View style={styles.historyText}>
-              <Text style={[styles.value, { color: c.text }]}>{payment.dateReceived} · ₹{payment.amountReceived}</Text>
-              {payment.notes ? <Text style={[styles.meta, { color: c.textSecondary }]}>{payment.notes}</Text> : null}
-            </View>
-            <Pressable onPress={() => handleDeletePayment(payment.id)} style={styles.iconBtn}>
-              <Ionicons name="trash-outline" size={18} color={c.danger} />
-            </Pressable>
+          <View style={styles.emptySection}>
+            <Text style={[styles.emptyText, { color: c.textSecondary }]}>{t('noTransactionsYet')}</Text>
           </View>
-        ))}
-      </View>
+        ) : (
+          payments.map((payment, idx) => (
+            <ListRow
+              key={payment.id}
+              title={formatINR(payment.amountReceived)}
+              subtitle={payment.dateReceived}
+              meta={payment.notes}
+              showDivider={idx < payments.length - 1}
+              trailing={
+                <IconButton
+                  icon="trash-outline"
+                  tone="danger"
+                  visualSize={36}
+                  size={18}
+                  accessibilityLabel={t('delete')}
+                  onPress={() => handleDeletePayment(payment.id)}
+                />
+              }
+            />
+          ))
+        )}
+      </SectionCard>
 
-      <View style={[styles.section, { borderTopColor: c.border }]}>
-        <Text style={[styles.label, { color: c.textMuted }]}>Follow-up history</Text>
+      <SectionCard
+        title={t('followUpHistory')}
+        trailing={
+          history.length > 0 ? <StatusBadge label={String(history.length)} numeric /> : undefined
+        }
+      >
         {history.length === 0 ? (
-          <Text style={[styles.notes, { color: c.textSecondary }]}>No follow-up notes yet.</Text>
-        ) : history.map((entry) => (
-          <View key={entry.id} style={styles.historyRow}>
-            <View style={styles.historyText}>
-              <Text style={[styles.value, { color: c.text }]}>
-                {entry.previousDate || 'No date'} → {entry.newDate || 'No date'}
-              </Text>
-              {entry.note ? <Text style={[styles.meta, { color: c.textSecondary }]}>{entry.note}</Text> : null}
-              <Text style={[styles.meta, { color: c.textMuted }]}>{new Date(entry.createdAt).toLocaleString()}</Text>
-            </View>
+          <View style={styles.emptySection}>
+            <Text style={[styles.emptyText, { color: c.textSecondary }]}>{t('noFollowUpHistory')}</Text>
           </View>
-        ))}
-      </View>
+        ) : (
+          history.map((entry, idx) => (
+            <ListRow
+              key={entry.id}
+              title={`${entry.previousDate || '—'} → ${entry.newDate || '—'}`}
+              subtitle={entry.note}
+              meta={formatDateTimeDisplay(new Date(entry.createdAt), locale)}
+              showDivider={idx < history.length - 1}
+            />
+          ))
+        )}
+      </SectionCard>
     </ScrollView>
-  );
-}
-
-function Info({ label, value }: { label: string; value: string }) {
-  const c = Colors[useColorScheme()];
-  return (
-    <View style={styles.gridItem}>
-      <Text style={[styles.label, { color: c.textMuted }]}>{label}</Text>
-      <Text style={[styles.value, { color: c.text }]}>{value}</Text>
-    </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  headerActions: { flexDirection: 'row', gap: 16, marginRight: 4 },
-  header: { alignItems: 'center', paddingVertical: 20, gap: 5 },
-  icon: { width: 56, height: 56, borderRadius: 28, alignItems: 'center', justifyContent: 'center' },
-  name: { fontSize: 18, fontWeight: '700' },
-  meta: { fontSize: 13 },
-  section: { paddingHorizontal: 16, paddingVertical: 14, borderTopWidth: StyleSheet.hairlineWidth, gap: 10 },
-  primaryRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  label: { fontSize: 12, marginBottom: 2 },
-  value: { fontSize: 15, fontWeight: '600' },
-  notes: { fontSize: 14, lineHeight: 20 },
-  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 16 },
-  gridItem: { minWidth: '40%' },
-  recordBtn: { minHeight: 42, borderRadius: 8, borderWidth: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 14 },
-  actionRow: { flexDirection: 'row', gap: 10 },
-  smallBtn: { flexDirection: 'row', alignItems: 'center', gap: 6, borderWidth: 1, borderRadius: 8, paddingVertical: 10, paddingHorizontal: 14 },
-  input: { minHeight: 44, borderWidth: 1, borderRadius: 8, paddingHorizontal: 12, fontSize: 15 },
-  notesInput: { height: 78, textAlignVertical: 'top', paddingTop: 10 },
-  historyRow: { flexDirection: 'row', justifyContent: 'space-between', gap: 8, paddingVertical: 8 },
-  historyText: { flex: 1, gap: 3 },
-  iconBtn: { padding: 4 },
+  centeredWrap: { padding: spacing.lg, maxWidth: 600, width: '100%', alignSelf: 'center' },
+  scrollContent: {
+    padding: spacing.lg,
+    paddingBottom: spacing['3xl'],
+    gap: spacing.lg,
+    maxWidth: 600,
+    width: '100%',
+    alignSelf: 'center',
+  },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    marginRight: spacing.xs,
+  },
+  cardBody: { gap: spacing.lg },
+  flexOne: { flex: 1 },
+  sinceRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: spacing.sm,
+  },
+  reminderRow: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+  },
+  emptySection: {
+    padding: spacing.lg,
+  },
+  emptyText: {
+    ...typography.meta,
+  },
 });

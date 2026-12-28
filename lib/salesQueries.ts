@@ -1,7 +1,9 @@
-import { and, asc, desc, eq, like, ne, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ne, or, sql, type SQL } from 'drizzle-orm';
 
 import { db } from '@/db/client';
 import { customers, productFollowUps, productPayments, products, stockItems } from '@/db/schema';
+import { likeContains } from '@/lib/core/search';
+import { todayDateKey } from '@/lib/date';
 import { normalizePhone } from '@/lib/phone';
 import { findDuplicateByPhone, saveCustomer } from '@/lib/queries';
 
@@ -81,26 +83,27 @@ const productListColumns = {
 };
 
 export function todayIsoDate(): string {
-  return new Date().toISOString().slice(0, 10);
+  return todayDateKey();
 }
 
 export async function getProducts(query?: string): Promise<ProductListItem[]> {
   const q = query?.trim();
-  const conditions = [eq(products.isDeleted, false)];
+  const conditions: SQL[] = [eq(products.isDeleted, false)];
   if (q) {
-    const pattern = `%${q}%`;
-    const digitsPattern = `%${normalizePhone(q)}%`;
-    conditions.push(
-      or(
-        like(products.productName, pattern),
-        like(products.modelNumber, pattern),
-        like(products.serialNumber, pattern),
-        like(products.guarantorName, pattern),
-        like(products.guarantorMobile, digitsPattern),
-        like(customers.name, pattern),
-        like(customers.primaryMobile, digitsPattern)
-      )!
-    );
+    const clauses: SQL[] = [
+      likeContains(products.productName, q),
+      likeContains(products.modelNumber, q),
+      likeContains(products.serialNumber, q),
+      likeContains(products.guarantorName, q),
+      likeContains(customers.name, q),
+    ];
+    const digits = normalizePhone(q);
+    if (digits.length > 0) {
+      clauses.push(likeContains(products.guarantorMobile, digits));
+      clauses.push(likeContains(customers.primaryMobile, digits));
+    }
+    const searchCondition = or(...clauses);
+    if (searchCondition) conditions.push(searchCondition);
   }
 
   return db
@@ -114,7 +117,7 @@ export async function getProducts(query?: string): Promise<ProductListItem[]> {
 }
 
 export async function getFollowUpProducts(bucket: FollowUpBucket): Promise<ProductListItem[]> {
-  const today = todayIsoDate();
+  const today = todayDateKey();
   const dateCondition =
     bucket === 'overdue'
       ? sql`${products.nextFollowUpDate} < ${today}`
@@ -218,31 +221,129 @@ export async function saveProduct(input: ProductFormInput): Promise<number> {
     updatedAt: now,
   };
 
-  let productId: number;
-  if (input.id) {
-    const existing = await getProductById(input.id);
-    await db.update(products).set(values).where(eq(products.id, input.id));
-    productId = input.id;
-    if (existing?.nextFollowUpDate !== values.nextFollowUpDate) {
-      await addFollowUpEntry(productId, existing?.nextFollowUpDate ?? null, values.nextFollowUpDate, 'Follow-up date updated');
-    }
-  } else {
-    const [inserted] = await db.insert(products).values({ ...values, createdAt: now }).returning({ id: products.id });
-    productId = inserted.id;
-    if (values.nextFollowUpDate) {
-      await addFollowUpEntry(productId, null, values.nextFollowUpDate, 'Initial follow-up date');
-    }
-  }
+  return db.transaction((tx) => {
+    const existing = input.id
+      ? tx
+          .select({
+            id: products.id,
+            stockItemId: products.stockItemId,
+            nextFollowUpDate: products.nextFollowUpDate,
+          })
+          .from(products)
+          .where(eq(products.id, input.id))
+          .get()
+      : undefined;
 
-  if (values.stockItemId) {
-    await db.update(stockItems).set({ status: 'Sold', updatedAt: now }).where(eq(stockItems.id, values.stockItemId));
-  }
+    if (values.stockItemId != null) {
+      const stockRow = tx
+        .select({ id: stockItems.id, status: stockItems.status, isDeleted: stockItems.isDeleted })
+        .from(stockItems)
+        .where(eq(stockItems.id, values.stockItemId))
+        .get();
+      if (!stockRow || stockRow.isDeleted) {
+        throw new Error('stock_not_found');
+      }
 
-  return productId;
+      const conflictingProduct = tx
+        .select({ id: products.id })
+        .from(products)
+        .where(
+          and(
+            eq(products.stockItemId, values.stockItemId),
+            eq(products.isDeleted, false),
+            input.id ? ne(products.id, input.id) : undefined
+          )
+        )
+        .get();
+
+      const isChangingToDifferentStock = existing?.stockItemId !== values.stockItemId;
+      if (conflictingProduct || (isChangingToDifferentStock && stockRow.status === 'Sold')) {
+        throw new Error('stock_already_sold');
+      }
+    }
+
+    let productId: number;
+    if (input.id) {
+      tx.update(products).set(values).where(eq(products.id, input.id)).run();
+      productId = input.id;
+      if (existing?.nextFollowUpDate !== values.nextFollowUpDate) {
+        tx.insert(productFollowUps)
+          .values({
+            productId,
+            previousDate: existing?.nextFollowUpDate ?? null,
+            newDate: values.nextFollowUpDate,
+            note: 'Follow-up date updated',
+            createdAt: now,
+          })
+          .run();
+      }
+    } else {
+      const inserted = tx
+        .insert(products)
+        .values({ ...values, createdAt: now })
+        .returning({ id: products.id })
+        .get();
+      if (!inserted) {
+        throw new Error('Failed to create product record.');
+      }
+      productId = inserted.id;
+      if (values.nextFollowUpDate) {
+        tx.insert(productFollowUps)
+          .values({
+            productId,
+            previousDate: null,
+            newDate: values.nextFollowUpDate,
+            note: 'Initial follow-up date',
+            createdAt: now,
+          })
+          .run();
+      }
+    }
+
+    if (existing?.stockItemId != null && existing.stockItemId !== values.stockItemId) {
+      tx.update(stockItems)
+        .set({ status: 'In Stock', updatedAt: now })
+        .where(eq(stockItems.id, existing.stockItemId))
+        .run();
+    }
+
+    if (values.stockItemId != null) {
+      tx.update(stockItems)
+        .set({ status: 'Sold', updatedAt: now })
+        .where(eq(stockItems.id, values.stockItemId))
+        .run();
+    }
+
+    return productId;
+  });
 }
 
 export async function softDeleteProduct(id: number): Promise<void> {
-  await db.update(products).set({ isDeleted: true, updatedAt: new Date().toISOString() }).where(eq(products.id, id));
+  const now = new Date().toISOString();
+
+  db.transaction((tx) => {
+    const existing = tx
+      .select({ stockItemId: products.stockItemId })
+      .from(products)
+      .where(eq(products.id, id))
+      .get();
+
+    tx.update(products).set({ isDeleted: true, updatedAt: now }).where(eq(products.id, id)).run();
+
+    if (existing?.stockItemId != null) {
+      const otherActive = tx
+        .select({ id: products.id })
+        .from(products)
+        .where(and(eq(products.stockItemId, existing.stockItemId), eq(products.isDeleted, false), ne(products.id, id)))
+        .get();
+      if (!otherActive) {
+        tx.update(stockItems)
+          .set({ status: 'In Stock', updatedAt: now })
+          .where(eq(stockItems.id, existing.stockItemId))
+          .run();
+      }
+    }
+  });
 }
 
 export async function getProductPayments(productId: number): Promise<PaymentEntry[]> {
@@ -308,10 +409,31 @@ export async function addFollowUpEntry(
 }
 
 export async function rescheduleFollowUp(productId: number, newDate: string, note?: string): Promise<void> {
-  const product = await getProductById(productId);
   const now = new Date().toISOString();
-  await db.update(products).set({ nextFollowUpDate: newDate || null, updatedAt: now }).where(eq(products.id, productId));
-  await addFollowUpEntry(productId, product?.nextFollowUpDate ?? null, newDate || null, note);
+  const normalizedDate = newDate || null;
+
+  db.transaction((tx) => {
+    const product = tx
+      .select({ nextFollowUpDate: products.nextFollowUpDate })
+      .from(products)
+      .where(eq(products.id, productId))
+      .get();
+
+    tx.update(products)
+      .set({ nextFollowUpDate: normalizedDate, updatedAt: now })
+      .where(eq(products.id, productId))
+      .run();
+
+    tx.insert(productFollowUps)
+      .values({
+        productId,
+        previousDate: product?.nextFollowUpDate ?? null,
+        newDate: normalizedDate,
+        note: note?.trim() || null,
+        createdAt: now,
+      })
+      .run();
+  });
 }
 
 export type StockListItem = {
@@ -336,10 +458,14 @@ export type StockFormInput = {
 
 export async function getStockItems(query?: string): Promise<StockListItem[]> {
   const q = query?.trim();
-  const conditions = [eq(stockItems.isDeleted, false)];
+  const conditions: SQL[] = [eq(stockItems.isDeleted, false)];
   if (q) {
-    const pattern = `%${q}%`;
-    conditions.push(or(like(stockItems.itemName, pattern), like(stockItems.serialNumber, pattern), like(stockItems.modelNumber, pattern))!);
+    const searchCondition = or(
+      likeContains(stockItems.itemName, q),
+      likeContains(stockItems.serialNumber, q),
+      likeContains(stockItems.modelNumber, q)
+    );
+    if (searchCondition) conditions.push(searchCondition);
   }
 
   return db
@@ -364,15 +490,49 @@ export async function getAvailableStockItems(): Promise<StockListItem[]> {
 }
 
 export async function getStockItemById(id: number): Promise<StockListItem | null> {
-  const rows = await getStockItems();
-  return rows.find((item) => item.id === id) ?? null;
+  const rows = await db
+    .select({
+      id: stockItems.id,
+      itemName: stockItems.itemName,
+      serialNumber: stockItems.serialNumber,
+      modelNumber: stockItems.modelNumber,
+      dealerPrice: stockItems.dealerPrice,
+      billingDate: stockItems.billingDate,
+      status: stockItems.status,
+      soldProductId: products.id,
+    })
+    .from(stockItems)
+    .leftJoin(products, and(eq(products.stockItemId, stockItems.id), eq(products.isDeleted, false)))
+    .where(and(eq(stockItems.id, id), eq(stockItems.isDeleted, false)))
+    .limit(1);
+  return rows[0] ?? null;
 }
 
 export async function findDuplicateStockSerial(rawSerial: string, excludeId?: number): Promise<StockListItem | null> {
   const serial = rawSerial.trim();
   if (!serial) return null;
-  const rows = await getStockItems(serial);
-  return rows.find((item) => item.serialNumber === serial && item.id !== excludeId) ?? null;
+  const rows = await db
+    .select({
+      id: stockItems.id,
+      itemName: stockItems.itemName,
+      serialNumber: stockItems.serialNumber,
+      modelNumber: stockItems.modelNumber,
+      dealerPrice: stockItems.dealerPrice,
+      billingDate: stockItems.billingDate,
+      status: stockItems.status,
+      soldProductId: products.id,
+    })
+    .from(stockItems)
+    .leftJoin(products, and(eq(products.stockItemId, stockItems.id), eq(products.isDeleted, false)))
+    .where(
+      and(
+        eq(stockItems.serialNumber, serial),
+        eq(stockItems.isDeleted, false),
+        excludeId ? ne(stockItems.id, excludeId) : undefined
+      )
+    )
+    .limit(1);
+  return rows[0] ?? null;
 }
 
 export async function saveStockItem(input: StockFormInput): Promise<number> {

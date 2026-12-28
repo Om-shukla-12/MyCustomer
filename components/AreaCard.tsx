@@ -1,6 +1,7 @@
-import { Pressable, StyleSheet, Text } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text } from 'react-native';
 
 import Colors from '@/constants/Colors';
+import { radius, spacing, tabularNums, typography } from '@/constants/theme';
 import { useColorScheme } from '@/components/useColorScheme';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { getAreaDisplayName } from '@/lib/areaDisplay';
@@ -14,13 +15,30 @@ type Props = {
 export function AreaCard({ area, onPress }: Props) {
   const c = Colors[useColorScheme()];
   const { t, lang } = useLanguage();
+  const displayName = getAreaDisplayName(area, lang);
+  const countLabel = `${area.count} ${area.count === 1 ? t('customerCountOne') : t('customerCountMany')}`;
+
   return (
-    <Pressable onPress={onPress} style={[styles.card, { backgroundColor: c.surface, borderColor: c.border }]}>
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={`${displayName}, ${countLabel}`}
+      android_ripple={Platform.OS === 'android' ? { color: c.surfaceAlt } : undefined}
+      style={({ pressed }) => [
+        styles.card,
+        {
+          backgroundColor: c.surface,
+          borderColor: c.border,
+          opacity: pressed && Platform.OS !== 'android' ? 0.85 : 1,
+          transform: [{ scale: pressed ? 0.98 : 1 }],
+        },
+      ]}
+    >
       <Text style={[styles.name, { color: c.text }]} numberOfLines={2}>
-        {getAreaDisplayName(area, lang)}
+        {displayName}
       </Text>
-      <Text style={[styles.count, { color: c.textMuted }]}>
-        {area.count} {area.count === 1 ? t('customerCountOne') : t('customerCountMany')}
+      <Text style={[styles.count, tabularNums, { color: c.textMuted }]} numberOfLines={1}>
+        {countLabel}
       </Text>
     </Pressable>
   );
@@ -30,11 +48,18 @@ const styles = StyleSheet.create({
   card: {
     flex: 1,
     borderWidth: 1,
-    borderRadius: 12,
-    padding: 14,
-    minHeight: 84,
-    justifyContent: 'center',
+    borderRadius: radius.md,
+    padding: spacing.md + 2,
+    minHeight: 88,
+    justifyContent: 'space-between',
+    overflow: 'hidden',
   },
-  name: { fontSize: 15, fontWeight: '600' },
-  count: { fontSize: 12, marginTop: 4 },
+  name: {
+    ...typography.rowTitle,
+  },
+  count: {
+    ...typography.caption,
+    fontWeight: '500',
+    marginTop: spacing.xs + 2,
+  },
 });

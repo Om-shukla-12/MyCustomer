@@ -1,7 +1,8 @@
-import { and, asc, desc, eq, like, or } from 'drizzle-orm';
+import { and, asc, desc, eq, or, type SQL } from 'drizzle-orm';
 
 import { db } from '@/db/client';
 import { areas, customers, todayVisits } from '@/db/schema';
+import { likeContains } from '@/lib/core/search';
 
 export type TodayVisitStatus = 'pending' | 'done';
 
@@ -20,46 +21,51 @@ export async function getTodayVisitCustomerIds(visitDate: string): Promise<Set<n
   const rows = await db
     .select({ customerId: todayVisits.customerId })
     .from(todayVisits)
-    .where(eq(todayVisits.visitDate, visitDate));
+    .innerJoin(customers, eq(todayVisits.customerId, customers.id))
+    .where(and(eq(todayVisits.visitDate, visitDate), eq(customers.isDeleted, false)));
   return new Set(rows.map((r) => r.customerId));
 }
 
 export async function toggleTodayVisit(customerId: number, visitDate: string): Promise<'added' | 'removed'> {
-  const existing = await db
-    .select({ id: todayVisits.id })
-    .from(todayVisits)
-    .where(and(eq(todayVisits.customerId, customerId), eq(todayVisits.visitDate, visitDate)))
-    .limit(1);
+  return db.transaction((tx) => {
+    const existing = tx
+      .select({ id: todayVisits.id })
+      .from(todayVisits)
+      .where(and(eq(todayVisits.customerId, customerId), eq(todayVisits.visitDate, visitDate)))
+      .get();
 
-  if (existing.length > 0) {
-    await db.delete(todayVisits).where(eq(todayVisits.id, existing[0].id));
-    return 'removed';
-  }
+    if (existing) {
+      tx.delete(todayVisits).where(eq(todayVisits.id, existing.id)).run();
+      return 'removed' as const;
+    }
 
-  const maxRow = await db
-    .select({ sortOrder: todayVisits.sortOrder })
-    .from(todayVisits)
-    .where(eq(todayVisits.visitDate, visitDate))
-    .orderBy(desc(todayVisits.sortOrder))
-    .limit(1);
-  const nextSortOrder = (maxRow[0]?.sortOrder ?? -1) + 1;
+    const maxRow = tx
+      .select({ sortOrder: todayVisits.sortOrder })
+      .from(todayVisits)
+      .where(eq(todayVisits.visitDate, visitDate))
+      .orderBy(desc(todayVisits.sortOrder))
+      .get();
+    const nextSortOrder = (maxRow?.sortOrder ?? -1) + 1;
 
-  await db.insert(todayVisits).values({
-    customerId,
-    visitDate,
-    status: 'pending',
-    sortOrder: nextSortOrder,
-    createdAt: new Date().toISOString(),
+    tx.insert(todayVisits)
+      .values({
+        customerId,
+        visitDate,
+        status: 'pending',
+        sortOrder: nextSortOrder,
+        createdAt: new Date().toISOString(),
+      })
+      .run();
+    return 'added' as const;
   });
-  return 'added';
 }
 
 export async function getTodayVisits(visitDate: string, query?: string): Promise<TodayVisitItem[]> {
-  const conditions = [eq(todayVisits.visitDate, visitDate)];
+  const conditions: SQL[] = [eq(todayVisits.visitDate, visitDate), eq(customers.isDeleted, false)];
   const q = query?.trim();
   if (q) {
-    const pattern = `%${q}%`;
-    conditions.push(or(like(customers.name, pattern), like(areas.name, pattern))!);
+    const searchCondition = or(likeContains(customers.name, q), likeContains(areas.name, q));
+    if (searchCondition) conditions.push(searchCondition);
   }
 
   const rows = await db
@@ -79,7 +85,7 @@ export async function getTodayVisits(visitDate: string, query?: string): Promise
     .where(and(...conditions))
     .orderBy(asc(todayVisits.sortOrder));
 
-  return rows.map((r) => ({ ...r, status: r.status as TodayVisitStatus }));
+  return rows.map((r) => ({ ...r, status: r.status === 'done' ? 'done' : 'pending' }));
 }
 
 export async function updateTodayVisitStatus(id: number, status: TodayVisitStatus): Promise<void> {
@@ -91,20 +97,23 @@ export async function removeTodayVisit(id: number): Promise<void> {
 }
 
 export async function reorderTodayVisit(visitDate: string, id: number, direction: 'up' | 'down'): Promise<void> {
-  const rows = await db
-    .select({ id: todayVisits.id, sortOrder: todayVisits.sortOrder })
-    .from(todayVisits)
-    .where(eq(todayVisits.visitDate, visitDate))
-    .orderBy(asc(todayVisits.sortOrder));
+  db.transaction((tx) => {
+    const rows = tx
+      .select({ id: todayVisits.id, sortOrder: todayVisits.sortOrder })
+      .from(todayVisits)
+      .where(eq(todayVisits.visitDate, visitDate))
+      .orderBy(asc(todayVisits.sortOrder))
+      .all();
 
-  const index = rows.findIndex((r) => r.id === id);
-  if (index === -1) return;
-  const swapIndex = direction === 'up' ? index - 1 : index + 1;
-  if (swapIndex < 0 || swapIndex >= rows.length) return;
+    const index = rows.findIndex((r) => r.id === id);
+    if (index === -1) return;
+    const swapIndex = direction === 'up' ? index - 1 : index + 1;
+    if (swapIndex < 0 || swapIndex >= rows.length) return;
 
-  const current = rows[index];
-  const swap = rows[swapIndex];
+    const current = rows[index];
+    const swap = rows[swapIndex];
 
-  await db.update(todayVisits).set({ sortOrder: swap.sortOrder }).where(eq(todayVisits.id, current.id));
-  await db.update(todayVisits).set({ sortOrder: current.sortOrder }).where(eq(todayVisits.id, swap.id));
+    tx.update(todayVisits).set({ sortOrder: swap.sortOrder }).where(eq(todayVisits.id, current.id)).run();
+    tx.update(todayVisits).set({ sortOrder: current.sortOrder }).where(eq(todayVisits.id, swap.id)).run();
+  });
 }

@@ -1,18 +1,38 @@
-import { useCallback, useState } from 'react';
-import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import { useCallback, useRef } from 'react';
+import { RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Stack, useFocusEffect, useRouter } from 'expo-router';
 
-import Colors from '@/constants/Colors';
+import {
+  EmptyState,
+  ErrorBanner,
+  IconButton,
+  ListRow,
+  LoadingState,
+  SectionCard,
+  useOptionalToast,
+} from '@/components/ui';
 import { useColorScheme } from '@/components/useColorScheme';
+import Colors from '@/constants/Colors';
+import { spacing, typography } from '@/constants/theme';
 import { useLanguage } from '@/contexts/LanguageContext';
-import { findDuplicateBusinessContacts, findDuplicateCustomers, type DuplicateGroup } from '@/lib/duplicates';
+import { useAsyncQuery } from '@/hooks/useAsyncQuery';
+import { useConfirmDeleteWithUndo } from '@/hooks/useConfirmDeleteWithUndo';
+import { restoreBusinessContact, softDeleteBusinessContact } from '@/lib/businessQueries';
 import { formatDateDisplay } from '@/lib/date';
+import {
+  findDuplicateBusinessContacts,
+  findDuplicateCustomers,
+  type DuplicateGroup,
+} from '@/lib/duplicates';
 import { formatPhoneDisplay } from '@/lib/phone';
 import { restoreCustomer, softDeleteCustomer } from '@/lib/queries';
-import { restoreBusinessContact, softDeleteBusinessContact } from '@/lib/businessQueries';
 
-function GroupCard({
+type DuplicateData = {
+  customers: DuplicateGroup[];
+  business: DuplicateGroup[];
+};
+
+function DuplicateGroupCard({
   group,
   onPressItem,
   onDelete,
@@ -21,38 +41,32 @@ function GroupCard({
   onPressItem: (id: number) => void;
   onDelete: (id: number, name: string) => void;
 }) {
-  const c = Colors[useColorScheme()];
   const { t, lang } = useLanguage();
+  const locale = lang === 'gu' ? 'gu-IN' : 'en-IN';
+  const countLabel = t('duplicateGroupCount', { count: String(group.items.length) });
+  const headerTitle = `${formatPhoneDisplay(group.phoneNumber)} · ${countLabel}`;
 
   return (
-    <View style={[styles.card, { backgroundColor: c.surface, borderColor: c.border }]}>
-      <Text style={[styles.groupHeader, { color: c.textMuted }]}>
-        {formatPhoneDisplay(group.phoneNumber)} · {t('duplicateGroupCount', { count: String(group.items.length) })}
-      </Text>
-      {group.items.map((item, i) => (
-        <View
+    <SectionCard title={headerTitle}>
+      {group.items.map((item, idx) => (
+        <ListRow
           key={item.id}
-          style={[styles.itemRow, { borderTopColor: c.border }]}
-        >
-          <Pressable onPress={() => onPressItem(item.id)} style={styles.itemText}>
-            <Text style={[styles.name, { color: c.text }]} numberOfLines={1}>
-              {item.name}
-            </Text>
-            <Text style={[styles.subtitle, { color: c.textMuted }]} numberOfLines={1}>
-              {item.subtitle} · {formatDateDisplay(new Date(item.createdAt), lang === 'gu' ? 'gu-IN' : 'en-IN')}
-            </Text>
-          </Pressable>
-          <Pressable
-            onPress={() => onDelete(item.id, item.name)}
-            accessibilityRole="button"
-            accessibilityLabel={t('delete')}
-            style={styles.deleteBtn}
-          >
-            <Ionicons name="trash-outline" size={18} color={c.danger} />
-          </Pressable>
-        </View>
+          title={item.name}
+          subtitle={`${item.subtitle} · ${formatDateDisplay(new Date(item.createdAt), locale)}`}
+          showDivider={idx < group.items.length - 1}
+          onPress={() => onPressItem(item.id)}
+          trailing={
+            <IconButton
+              icon="trash-outline"
+              tone="danger"
+              size={18}
+              accessibilityLabel={`${t('delete')} ${item.name}`}
+              onPress={() => onDelete(item.id, item.name)}
+            />
+          }
+        />
       ))}
-    </View>
+    </SectionCard>
   );
 }
 
@@ -60,119 +74,180 @@ export default function FindDuplicatesScreen() {
   const c = Colors[useColorScheme()];
   const { t } = useLanguage();
   const router = useRouter();
-  const [customerGroups, setCustomerGroups] = useState<DuplicateGroup[]>([]);
-  const [businessGroups, setBusinessGroups] = useState<DuplicateGroup[]>([]);
+  const toast = useOptionalToast();
+  const { confirmDelete } = useConfirmDeleteWithUndo(toast?.showToast);
+  const isFirstFocus = useRef(true);
 
-  const refetch = useCallback(() => {
-    findDuplicateCustomers().then(setCustomerGroups);
-    findDuplicateBusinessContacts().then(setBusinessGroups);
+  const loadDuplicates = useCallback(async (): Promise<DuplicateData> => {
+    const [customers, business] = await Promise.all([
+      findDuplicateCustomers(),
+      findDuplicateBusinessContacts(),
+    ]);
+    return { customers, business };
   }, []);
 
-  useFocusEffect(refetch);
+  const { data, loading, refreshing, error, reload, refresh } = useAsyncQuery<DuplicateData>(
+    loadDuplicates,
+    [],
+    { initialData: { customers: [], business: [] } }
+  );
 
-  const handleDeleteCustomer = (id: number, name: string) => {
-    Alert.alert(t('deleteConfirmTitle'), t('deleteConfirmMessage', { name }), [
-      { text: t('cancel'), style: 'cancel' },
-      {
-        text: t('delete'),
-        style: 'destructive',
-        onPress: async () => {
+  useFocusEffect(
+    useCallback(() => {
+      if (isFirstFocus.current) {
+        isFirstFocus.current = false;
+        return;
+      }
+      void reload();
+    }, [reload])
+  );
+
+  const handleDeleteCustomer = useCallback(
+    (id: number, name: string) => {
+      confirmDelete({
+        title: t('deleteConfirmTitle'),
+        message: t('deleteConfirmMessage', { name }),
+        confirmLabel: t('delete'),
+        cancelLabel: t('cancel'),
+        deletedTitle: t('customerDeleted'),
+        deletedMessage: t('customerDeleted'),
+        undoLabel: t('undo'),
+        okLabel: t('ok'),
+        onDelete: async () => {
           await softDeleteCustomer(id);
-          refetch();
-          setTimeout(() => {
-            Alert.alert(t('customerDeleted'), undefined, [
-              { text: t('undo'), onPress: () => { restoreCustomer(id).then(refetch); } },
-              { text: t('ok'), style: 'cancel' },
-            ]);
-          }, 300);
+          await reload();
         },
-      },
-    ]);
-  };
+        onUndo: async () => {
+          await restoreCustomer(id);
+          await reload();
+        },
+        onError: () => {
+          toast?.showToast({ message: t('actionFailed'), tone: 'danger' });
+        },
+      });
+    },
+    [confirmDelete, reload, t, toast]
+  );
 
-  const handleDeleteBusiness = (id: number, name: string) => {
-    Alert.alert(t('deleteBusinessContactConfirmTitle'), t('deleteBusinessContactConfirmMessage', { name }), [
-      { text: t('cancel'), style: 'cancel' },
-      {
-        text: t('delete'),
-        style: 'destructive',
-        onPress: async () => {
+  const handleDeleteBusiness = useCallback(
+    (id: number, name: string) => {
+      confirmDelete({
+        title: t('deleteBusinessContactConfirmTitle'),
+        message: t('deleteBusinessContactConfirmMessage', { name }),
+        confirmLabel: t('delete'),
+        cancelLabel: t('cancel'),
+        deletedTitle: t('businessContactDeleted'),
+        deletedMessage: t('businessContactDeleted'),
+        undoLabel: t('undo'),
+        okLabel: t('ok'),
+        onDelete: async () => {
           await softDeleteBusinessContact(id);
-          refetch();
-          setTimeout(() => {
-            Alert.alert(t('businessContactDeleted'), undefined, [
-              { text: t('undo'), onPress: () => { restoreBusinessContact(id).then(refetch); } },
-              { text: t('ok'), style: 'cancel' },
-            ]);
-          }, 300);
+          await reload();
         },
-      },
-    ]);
-  };
+        onUndo: async () => {
+          await restoreBusinessContact(id);
+          await reload();
+        },
+        onError: () => {
+          toast?.showToast({ message: t('actionFailed'), tone: 'danger' });
+        },
+      });
+    },
+    [confirmDelete, reload, t, toast]
+  );
 
-  const totalGroups = customerGroups.length + businessGroups.length;
+  const totalGroups = data.customers.length + data.business.length;
 
   return (
-    <ScrollView style={[styles.container, { backgroundColor: c.background }]} contentContainerStyle={styles.content}>
-      <Stack.Screen options={{ title: t('findDuplicates') }} />
+    <ScrollView
+      style={[styles.container, { backgroundColor: c.bg }]}
+      contentContainerStyle={styles.content}
+      refreshControl={
+        <RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} tintColor={c.accent} />
+      }
+    >
+      <Stack.Screen options={{ title: t('stackTitleDuplicates') }} />
 
-      {totalGroups === 0 ? (
-        <View style={styles.empty}>
-          <Ionicons name="checkmark-circle-outline" size={36} color={c.accent} />
-          <Text style={[styles.emptyText, { color: c.textSecondary }]}>{t('noDuplicatesFound')}</Text>
-        </View>
-      ) : (
-        <>
-          {customerGroups.length > 0 ? (
-            <>
-              <Text style={[styles.sectionLabel, { color: c.textMuted }]}>{t('duplicateCustomers')}</Text>
-              {customerGroups.map((group) => (
-                <GroupCard
-                  key={group.phoneNumber}
-                  group={group}
-                  onPressItem={(id) => router.push({ pathname: '/customer/[id]', params: { id: String(id) } })}
-                  onDelete={handleDeleteCustomer}
-                />
-              ))}
-            </>
-          ) : null}
+      <View style={styles.inner}>
+        {error ? (
+          <ErrorBanner
+            message={t('loadFailed')}
+            retryLabel={t('retry')}
+            onRetry={() => void reload()}
+          />
+        ) : null}
 
-          {businessGroups.length > 0 ? (
-            <>
-              <Text style={[styles.sectionLabel, { color: c.textMuted }]}>{t('duplicateBusinessContacts')}</Text>
-              {businessGroups.map((group) => (
-                <GroupCard
-                  key={group.phoneNumber}
-                  group={group}
-                  onPressItem={(id) => router.push({ pathname: '/business/[id]', params: { id: String(id) } })}
-                  onDelete={handleDeleteBusiness}
-                />
-              ))}
-            </>
-          ) : null}
-        </>
-      )}
+        {loading && totalGroups === 0 ? (
+          <LoadingState message={t('loading')} />
+        ) : totalGroups === 0 && !error ? (
+          <EmptyState
+            icon="checkmark-circle-outline"
+            title={t('noDuplicatesFound')}
+          />
+        ) : (
+          <>
+            {data.customers.length > 0 ? (
+              <View style={styles.section}>
+                <Text style={[styles.sectionHeader, { color: c.textSecondary }]}>
+                  {t('duplicateCustomers')}
+                </Text>
+                {data.customers.map((group) => (
+                  <DuplicateGroupCard
+                    key={`cust-${group.phoneNumber}`}
+                    group={group}
+                    onPressItem={(id) =>
+                      router.push({ pathname: '/customer/[id]', params: { id: String(id) } })
+                    }
+                    onDelete={handleDeleteCustomer}
+                  />
+                ))}
+              </View>
+            ) : null}
+
+            {data.business.length > 0 ? (
+              <View style={styles.section}>
+                <Text style={[styles.sectionHeader, { color: c.textSecondary }]}>
+                  {t('duplicateBusinessContacts')}
+                </Text>
+                {data.business.map((group) => (
+                  <DuplicateGroupCard
+                    key={`biz-${group.phoneNumber}`}
+                    group={group}
+                    onPressItem={(id) =>
+                      router.push({ pathname: '/business/[id]', params: { id: String(id) } })
+                    }
+                    onDelete={handleDeleteBusiness}
+                  />
+                ))}
+              </View>
+            ) : null}
+          </>
+        )}
+      </View>
     </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  content: { padding: 16, paddingBottom: 40 },
-  sectionLabel: { fontSize: 12, marginBottom: 8, marginTop: 8, textTransform: 'uppercase' },
-  empty: { alignItems: 'center', gap: 10, paddingTop: 64 },
-  emptyText: { fontSize: 14, textAlign: 'center', paddingHorizontal: 32 },
-  card: { borderWidth: 1, borderRadius: 10, overflow: 'hidden', marginBottom: 16 },
-  groupHeader: { fontSize: 12, fontWeight: '600', padding: 12, textTransform: 'uppercase' },
-  itemRow: {
-    flexDirection: 'row',
+  content: {
+    padding: spacing.lg,
+    paddingBottom: spacing['3xl'],
     alignItems: 'center',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderTopWidth: StyleSheet.hairlineWidth,
   },
-  itemText: { flex: 1 },
-  name: { fontSize: 15, fontWeight: '600' },
-  subtitle: { fontSize: 12, marginTop: 2 },
-  deleteBtn: { width: 32, height: 32, alignItems: 'center', justifyContent: 'center' },
+  inner: {
+    width: '100%',
+    maxWidth: 600,
+    gap: spacing.xl,
+  },
+  section: {
+    gap: spacing.md,
+  },
+  sectionHeader: {
+    ...typography.caption,
+    fontWeight: '700',
+    letterSpacing: 0.4,
+    textTransform: 'uppercase',
+    paddingHorizontal: spacing.xs,
+  },
 });

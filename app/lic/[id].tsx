@@ -1,12 +1,28 @@
-import { useCallback, useState } from 'react';
-import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import { useCallback, useRef, useState } from 'react';
+import { RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 
 import Colors from '@/constants/Colors';
+import { spacing, tabularNums, typography } from '@/constants/theme';
 import { useColorScheme } from '@/components/useColorScheme';
 import { CallButton } from '@/components/CallButton';
+import {
+  Button,
+  DetailHeader,
+  EmptyState,
+  ErrorBanner,
+  IconButton,
+  InfoRow,
+  ListRow,
+  LoadingState,
+  SectionCard,
+  StatusBadge,
+  useToast,
+  type ListRowTone,
+} from '@/components/ui';
+import { formatINR } from '@/components/utils/formatCurrency';
 import { useLanguage } from '@/contexts/LanguageContext';
+import { useConfirmDeleteWithUndo } from '@/hooks/useConfirmDeleteWithUndo';
 import { getAreaDisplayName } from '@/lib/areaDisplay';
 import { formatPhoneDisplay } from '@/lib/phone';
 import { shareLicCustomer } from '@/lib/licShare';
@@ -22,66 +38,160 @@ import {
   type LicLedgerEntry,
 } from '@/lib/licQueries';
 
+function formatAmountOnly(amount: number): string {
+  return formatINR(Math.abs(amount)).replace(/^₹/, '');
+}
+
 export default function LicCustomerDetailScreen() {
   const c = Colors[useColorScheme()];
   const { t, lang } = useLanguage();
   const router = useRouter();
+  const { showToast } = useToast();
+  const { confirmDelete } = useConfirmDeleteWithUndo(showToast);
   const { id } = useLocalSearchParams<{ id: string }>();
   const customerId = Number(id);
+  const isValidId = Number.isInteger(customerId) && customerId > 0;
+
   const [item, setItem] = useState<LicCustomerDetail | null>(null);
   const [balance, setBalance] = useState(0);
   const [ledgerEntries, setLedgerEntries] = useState<LicLedgerEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const reqIdRef = useRef(0);
+
+  const loadData = useCallback(
+    async (isRefresh = false) => {
+      if (!isValidId) {
+        setItem(null);
+        setLoading(false);
+        setRefreshing(false);
+        return;
+      }
+      const reqId = ++reqIdRef.current;
+      if (isRefresh) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
+      setError(null);
+      try {
+        const [detail, bal, entries] = await Promise.all([
+          getLicCustomerById(customerId),
+          getLicBalance(customerId),
+          getLicLedgerEntries(customerId),
+        ]);
+        if (reqId !== reqIdRef.current) return;
+        setItem(detail);
+        setBalance(bal);
+        setLedgerEntries(entries);
+      } catch (err) {
+        if (reqId !== reqIdRef.current) return;
+        console.warn('Failed to load LIC policy:', err);
+        setError(t('loadFailed'));
+      } finally {
+        if (reqId === reqIdRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [customerId, isValidId, t]
+  );
 
   useFocusEffect(
     useCallback(() => {
-      if (Number.isNaN(customerId)) return;
-      getLicCustomerById(customerId).then(setItem);
-      getLicBalance(customerId).then(setBalance);
-      getLicLedgerEntries(customerId).then(setLedgerEntries);
-    }, [customerId])
+      void loadData(false);
+      return () => {
+        reqIdRef.current += 1;
+      };
+    }, [loadData])
   );
 
+  const handleGoBack = () => {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/lic');
+    }
+  };
+
   const handleDeleteEntry = (entryId: number) => {
-    Alert.alert(t('deleteLedgerEntryConfirmTitle'), t('deleteLedgerEntryConfirmMessage'), [
-      { text: t('cancel'), style: 'cancel' },
-      {
-        text: t('delete'),
-        style: 'destructive',
-        onPress: async () => {
-          await deleteLicLedgerEntry(entryId);
-          getLicBalance(customerId).then(setBalance);
-          getLicLedgerEntries(customerId).then(setLedgerEntries);
-        },
+    confirmDelete({
+      title: t('deleteLedgerEntryConfirmTitle'),
+      message: t('deleteLedgerEntryConfirmMessage'),
+      confirmLabel: t('delete'),
+      cancelLabel: t('cancel'),
+      deletedMessage: t('ledgerEntryDeleted'),
+      okLabel: t('ok'),
+      onDelete: async () => {
+        await deleteLicLedgerEntry(entryId);
+        await loadData(true);
       },
-    ]);
+      onError: () => {
+        showToast({ message: t('actionFailed'), tone: 'danger' });
+      },
+    });
   };
 
   const handleDelete = () => {
     if (!item) return;
-    Alert.alert(t('deleteLicConfirmTitle'), t('deleteLicConfirmMessage', { name: item.assuredName }), [
-      { text: t('cancel'), style: 'cancel' },
-      {
-        text: t('delete'),
-        style: 'destructive',
-        onPress: async () => {
-          await softDeleteLicCustomer(customerId);
-          router.back();
-          setTimeout(() => {
-            Alert.alert(t('licCustomerDeleted'), undefined, [
-              { text: t('undo'), onPress: () => restoreLicCustomer(customerId) },
-              { text: t('ok'), style: 'cancel' },
-            ]);
-          }, 300);
-        },
+    confirmDelete({
+      title: t('deleteLicConfirmTitle'),
+      message: t('deleteLicConfirmMessage', { name: item.assuredName }),
+      confirmLabel: t('delete'),
+      cancelLabel: t('cancel'),
+      deletedMessage: t('licCustomerDeleted'),
+      undoLabel: t('undo'),
+      okLabel: t('ok'),
+      onDelete: async () => {
+        await softDeleteLicCustomer(customerId);
+        setTimeout(() => handleGoBack(), 0);
       },
-    ]);
+      onUndo: () => restoreLicCustomer(customerId),
+      onError: () => {
+        showToast({ message: t('actionFailed'), tone: 'danger' });
+      },
+    });
   };
 
-  if (!item) {
-    return <View style={[styles.container, { backgroundColor: c.background }]} />;
+  if (loading && !item) {
+    return (
+      <View style={[styles.container, { backgroundColor: c.bg }]}>
+        <Stack.Screen options={{ title: t('stackTitleLicDetail') }} />
+        <LoadingState message={t('loading')} />
+      </View>
+    );
   }
 
-  const areaLabel = item.areaName ? getAreaDisplayName({ name: item.areaName, nameGu: item.areaNameGu }, lang) : null;
+  if (error && !item) {
+    return (
+      <View style={[styles.container, { backgroundColor: c.bg }]}>
+        <Stack.Screen options={{ title: t('stackTitleLicDetail') }} />
+        <View style={styles.centeredWrap}>
+          <ErrorBanner message={error} retryLabel={t('retry')} onRetry={() => void loadData(false)} />
+        </View>
+      </View>
+    );
+  }
+
+  if (!item) {
+    return (
+      <View style={[styles.container, { backgroundColor: c.bg }]}>
+        <Stack.Screen options={{ title: t('stackTitleLicDetail') }} />
+        <EmptyState
+          icon="shield-outline"
+          title={t('noLicFound')}
+          actionLabel={t('goToHomeScreen')}
+          onAction={handleGoBack}
+        />
+      </View>
+    );
+  }
+
+  const areaLabel = item.areaName
+    ? getAreaDisplayName({ name: item.areaName, nameGu: item.areaNameGu }, lang)
+    : null;
   const modeKey = item.mode ? licModeTranslationKey(item.mode) : null;
   const modeLabel = item.mode ? (modeKey ? t(modeKey) : item.mode) : null;
   const totalPremium =
@@ -89,236 +199,268 @@ export default function LicCustomerDetailScreen() {
       ? item.installmentPremium * item.installmentsDue
       : null;
 
-  const handleShare = () => {
-    shareLicCustomer(item, areaLabel, modeLabel, totalPremium, t);
+  const handleShare = async () => {
+    try {
+      await shareLicCustomer(item, areaLabel, modeLabel, totalPremium, t);
+    } catch (err) {
+      console.warn('Failed to share LIC policy:', err);
+      showToast({ message: t('actionFailed'), tone: 'danger' });
+    }
   };
 
+  const balanceTone: ListRowTone =
+    balance > 10000 ? 'danger' : balance > 5000 ? 'warning' : balance < 0 ? 'success' : 'default';
   const balanceColor =
     balance > 10000 ? c.danger : balance > 5000 ? c.warning : balance < 0 ? c.whatsapp : c.text;
 
+  const policyRows: { label: string; value: string; tabular?: boolean }[] = [];
+  if (item.dateOfCommencement) {
+    policyRows.push({ label: t('dateOfCommencement'), value: item.dateOfCommencement, tabular: true });
+  }
+  if (item.planTerm) {
+    policyRows.push({ label: t('planTerm'), value: item.planTerm, tabular: true });
+  }
+  if (modeLabel) {
+    policyRows.push({ label: t('mode'), value: modeLabel });
+  }
+  if (item.fupDate) {
+    policyRows.push({ label: t('fupLabel'), value: item.fupDate, tabular: true });
+  }
+  if (item.flag) {
+    policyRows.push({ label: t('flag'), value: item.flag });
+  }
+  if (item.installmentPremium != null) {
+    policyRows.push({ label: t('installmentPremium'), value: formatINR(item.installmentPremium), tabular: true });
+  }
+  if (item.installmentsDue != null) {
+    policyRows.push({ label: t('installmentsDue'), value: String(item.installmentsDue), tabular: true });
+  }
+  if (totalPremium != null) {
+    policyRows.push({ label: t('totalPremium'), value: formatINR(totalPremium), tabular: true });
+  }
+
   return (
-    <ScrollView style={[styles.container, { backgroundColor: c.background }]}>
+    <ScrollView
+      style={[styles.container, { backgroundColor: c.bg }]}
+      contentContainerStyle={styles.scrollContent}
+      refreshControl={
+        <RefreshControl
+          refreshing={refreshing}
+          onRefresh={() => void loadData(true)}
+          tintColor={c.accent}
+          colors={[c.accent]}
+        />
+      }
+    >
       <Stack.Screen
         options={{
           title: item.assuredName,
           headerRight: () => (
             <View style={styles.headerActions}>
-              <Pressable accessibilityRole="button" accessibilityLabel={t('shareLicA11y')} onPress={handleShare}>
-                <Ionicons name="share-outline" size={22} color={c.text} />
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
+              <IconButton
+                icon="share-outline"
+                visualSize={36}
+                size={21}
+                accessibilityLabel={t('shareLicA11y')}
+                onPress={() => void handleShare()}
+              />
+              <IconButton
+                icon="create-outline"
+                visualSize={36}
+                size={21}
                 accessibilityLabel={t('editLicTitle')}
                 onPress={() => router.push({ pathname: '/lic/form', params: { id: String(customerId) } })}
-              >
-                <Ionicons name="create-outline" size={22} color={c.text} />
-              </Pressable>
-              <Pressable accessibilityRole="button" accessibilityLabel={t('delete')} onPress={handleDelete}>
-                <Ionicons name="trash-outline" size={22} color={c.danger} />
-              </Pressable>
+              />
+              <IconButton
+                icon="trash-outline"
+                tone="danger"
+                visualSize={36}
+                size={21}
+                accessibilityLabel={t('delete')}
+                onPress={handleDelete}
+              />
             </View>
           ),
         }}
       />
 
-      <View style={styles.header}>
-        <View style={[styles.icon, { backgroundColor: c.accentBg }]}>
-          <Ionicons name="shield-checkmark-outline" size={26} color={c.accent} />
-        </View>
-        <Text style={[styles.name, { color: c.text }]}>{item.assuredName}</Text>
-        <View style={styles.metaRow}>
-          <Ionicons name="document-text-outline" size={14} color={c.textSecondary} />
-          <Text style={[styles.meta, { color: c.textSecondary }]}>{item.policyNo}</Text>
-        </View>
-        {areaLabel ? (
-          <View style={styles.metaRow}>
-            <Ionicons name="location-outline" size={14} color={c.textSecondary} />
-            <Text style={[styles.meta, { color: c.textSecondary }]}>{areaLabel}</Text>
-          </View>
-        ) : null}
-      </View>
+      {error ? (
+        <ErrorBanner message={error} retryLabel={t('retry')} onRetry={() => void loadData(false)} />
+      ) : null}
 
-      <View style={[styles.section, { borderTopColor: c.border }]}>
-        <View style={styles.primaryRow}>
-          <View>
-            <Text style={[styles.label, { color: c.textMuted }]}>{t('balanceLabel')}</Text>
-            <Text style={[styles.balanceValue, { color: balanceColor }]}>
-              {balance === 0 ? t('settledLabel') : `₹${Math.abs(balance)}`}
+      <DetailHeader
+        title={item.assuredName}
+        subtitle={areaLabel ? `${item.policyNo} · ${areaLabel}` : item.policyNo}
+        icon="shield-checkmark-outline"
+        tone={balance > 10000 ? 'danger' : balance > 5000 ? 'warning' : 'accent'}
+        badgeLabel={
+          item.installmentsDue != null && item.installmentsDue > 0
+            ? t('installmentsDueShort', { count: String(item.installmentsDue) })
+            : null
+        }
+        badgeTone={item.installmentsDue && item.installmentsDue > 1 ? 'warning' : 'neutral'}
+        actions={
+          <Button
+            label={t('recordPayment')}
+            variant="primary"
+            icon="cash-outline"
+            onPress={() => router.push({ pathname: '/lic/payment', params: { id: String(customerId) } })}
+          />
+        }
+      />
+
+      <SectionCard title={t('balanceLabel')} padded>
+        <View style={styles.balanceRow}>
+          <View style={styles.balanceText}>
+            <Text style={[styles.balanceValue, tabularNums, { color: balanceColor }]}>
+              {balance === 0 ? t('settledLabel') : formatINR(Math.abs(balance))}
             </Text>
             {balance !== 0 ? (
-              <Text style={[styles.meta, { color: c.textSecondary }]}>
+              <Text style={[styles.balanceHint, { color: c.textSecondary }]}>
                 {balance > 0 ? t('remainingToCollect') : t('creditToAdjust')}
               </Text>
             ) : null}
           </View>
-          <Pressable
-            onPress={() => router.push({ pathname: '/lic/payment', params: { id: String(customerId) } })}
-            style={[styles.recordBtn, { backgroundColor: c.accentBg, borderColor: c.accent }]}
-          >
-            <Text style={{ color: c.accent, fontSize: 14, fontWeight: '600' }}>{t('recordPayment')}</Text>
-          </Pressable>
+          <StatusBadge
+            label={balance === 0 ? t('settledLabel') : balance > 0 ? t('amountDue') : t('creditToAdjust')}
+            tone={balanceTone === 'default' ? 'neutral' : balanceTone}
+          />
         </View>
-      </View>
+      </SectionCard>
 
       {item.phoneNumber ? (
-        <View style={[styles.section, { borderTopColor: c.border }]}>
-          <View style={styles.primaryRow}>
-            <View>
-              <Text style={[styles.label, { color: c.textMuted }]}>{t('primary')}</Text>
-              <Text style={[styles.value, { color: c.text }]}>{formatPhoneDisplay(item.phoneNumber)}</Text>
-            </View>
-            <CallButton phoneNumber={item.phoneNumber} size="lg" accessibilityLabel={`${t('call')} ${item.assuredName}`} />
-          </View>
-        </View>
+        <SectionCard title={t('primary')}>
+          <InfoRow
+            label={t('primaryMobile')}
+            value={formatPhoneDisplay(item.phoneNumber)}
+            tabular
+            showDivider={false}
+            trailing={
+              <CallButton
+                phoneNumber={item.phoneNumber}
+                accessibilityLabel={`${t('call')} ${item.assuredName}`}
+              />
+            }
+          />
+        </SectionCard>
       ) : null}
 
-      <View style={[styles.section, { borderTopColor: c.border }]}>
-        <View style={styles.grid}>
-          {item.dateOfCommencement ? (
-            <View style={styles.gridItem}>
-              <Text style={[styles.label, { color: c.textMuted }]}>{t('dateOfCommencement')}</Text>
-              <Text style={[styles.value, { color: c.text }]}>{item.dateOfCommencement}</Text>
-            </View>
-          ) : null}
-          {item.planTerm ? (
-            <View style={styles.gridItem}>
-              <Text style={[styles.label, { color: c.textMuted }]}>{t('planTerm')}</Text>
-              <Text style={[styles.value, { color: c.text }]}>{item.planTerm}</Text>
-            </View>
-          ) : null}
-          {modeLabel ? (
-            <View style={styles.gridItem}>
-              <Text style={[styles.label, { color: c.textMuted }]}>{t('mode')}</Text>
-              <Text style={[styles.value, { color: c.text }]}>{modeLabel}</Text>
-            </View>
-          ) : null}
-          {item.fupDate ? (
-            <View style={styles.gridItem}>
-              <Text style={[styles.label, { color: c.textMuted }]}>{t('fupLabel')}</Text>
-              <Text style={[styles.value, { color: c.text }]}>{item.fupDate}</Text>
-            </View>
-          ) : null}
-          {item.flag ? (
-            <View style={styles.gridItem}>
-              <Text style={[styles.label, { color: c.textMuted }]}>{t('flag')}</Text>
-              <Text style={[styles.value, { color: c.text }]}>{item.flag}</Text>
-            </View>
-          ) : null}
-          {item.installmentPremium != null ? (
-            <View style={styles.gridItem}>
-              <Text style={[styles.label, { color: c.textMuted }]}>{t('installmentPremium')}</Text>
-              <Text style={[styles.value, { color: c.text }]}>₹{item.installmentPremium}</Text>
-            </View>
-          ) : null}
-          {item.installmentsDue != null ? (
-            <View style={styles.gridItem}>
-              <Text style={[styles.label, { color: c.textMuted }]}>{t('installmentsDue')}</Text>
-              <Text style={[styles.value, { color: c.text }]}>{item.installmentsDue}</Text>
-            </View>
-          ) : null}
-          {totalPremium != null ? (
-            <View style={styles.gridItem}>
-              <Text style={[styles.label, { color: c.textMuted }]}>{t('totalPremium')}</Text>
-              <Text style={[styles.value, { color: c.text }]}>₹{totalPremium}</Text>
-            </View>
-          ) : null}
-        </View>
-      </View>
+      {policyRows.length > 0 ? (
+        <SectionCard title={t('stackTitleLicDetail')}>
+          {policyRows.map((row, idx) => (
+            <InfoRow
+              key={row.label}
+              label={row.label}
+              value={row.value}
+              tabular={row.tabular}
+              showDivider={idx < policyRows.length - 1}
+            />
+          ))}
+        </SectionCard>
+      ) : null}
 
       {item.notes ? (
-        <View style={[styles.section, { borderTopColor: c.border }]}>
-          <Text style={[styles.label, { color: c.textMuted }]}>{t('notes')}</Text>
-          <Text style={[styles.notes, { color: c.textSecondary }]}>{item.notes}</Text>
-        </View>
+        <SectionCard title={t('notes')}>
+          <InfoRow label={t('notes')} value={item.notes} stacked showDivider={false} />
+        </SectionCard>
       ) : null}
 
-      <View style={[styles.section, { borderTopColor: c.border }]}>
-        <Text style={[styles.label, { color: c.textMuted }]}>{t('transactionHistory')}</Text>
+      <SectionCard
+        title={t('transactionHistory')}
+        trailing={
+          ledgerEntries.length > 0 ? <StatusBadge label={String(ledgerEntries.length)} numeric /> : undefined
+        }
+      >
         {ledgerEntries.length === 0 ? (
-          <Text style={[styles.notes, { color: c.textSecondary }]}>{t('noTransactionsYet')}</Text>
+          <View style={styles.emptySection}>
+            <Text style={[styles.emptyText, { color: c.textSecondary }]}>{t('noTransactionsYet')}</Text>
+          </View>
         ) : (
-          ledgerEntries.map((entry) => {
+          ledgerEntries.map((entry, idx) => {
             const methodKey = entry.paymentMethod ? paymentMethodTranslationKey(entry.paymentMethod) : null;
             const methodLabel = entry.paymentMethod ? (methodKey ? t(methodKey) : entry.paymentMethod) : null;
-            const entryBalanceColor =
+            const entryTone: ListRowTone =
               entry.balanceAfter > 10000
-                ? c.danger
+                ? 'danger'
                 : entry.balanceAfter > 5000
-                  ? c.warning
+                  ? 'warning'
                   : entry.balanceAfter < 0
-                    ? c.whatsapp
-                    : c.textSecondary;
+                    ? 'success'
+                    : 'muted';
             return (
-              <View key={entry.id} style={styles.ledgerRow}>
-                <View style={styles.ledgerLeft}>
-                  <Text style={[styles.value, { color: c.text }]}>
-                    {entry.date} · ₹{entry.amountPaid}
-                    {methodLabel ? ` · ${methodLabel}` : ''}
-                  </Text>
-                  {entry.notes ? (
-                    <Text style={[styles.meta, { color: c.textSecondary }]}>{entry.notes}</Text>
-                  ) : null}
-                  <Text style={[styles.meta, { color: entryBalanceColor }]}>
-                    {entry.balanceAfter === 0
+              <ListRow
+                key={entry.id}
+                title={formatINR(entry.amountPaid)}
+                subtitle={methodLabel ? `${entry.date} · ${methodLabel}` : entry.date}
+                meta={
+                  entry.notes
+                    ? `${entry.notes} · ${
+                        entry.balanceAfter === 0
+                          ? t('settledLabel')
+                          : t('balanceAfterShort', { amount: formatAmountOnly(entry.balanceAfter) })
+                      }`
+                    : entry.balanceAfter === 0
                       ? t('settledLabel')
-                      : t('balanceAfterShort', { amount: String(Math.abs(entry.balanceAfter)) })}
-                  </Text>
-                </View>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t('delete')}
-                  onPress={() => handleDeleteEntry(entry.id)}
-                  style={styles.ledgerDelete}
-                >
-                  <Ionicons name="trash-outline" size={18} color={c.danger} />
-                </Pressable>
-              </View>
+                      : t('balanceAfterShort', { amount: formatAmountOnly(entry.balanceAfter) })
+                }
+                metaTone={entryTone}
+                showDivider={idx < ledgerEntries.length - 1}
+                trailing={
+                  <IconButton
+                    icon="trash-outline"
+                    tone="danger"
+                    visualSize={36}
+                    size={18}
+                    accessibilityLabel={t('delete')}
+                    onPress={() => handleDeleteEntry(entry.id)}
+                  />
+                }
+              />
             );
           })
         )}
-      </View>
+      </SectionCard>
     </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  headerActions: { flexDirection: 'row', gap: 16, marginRight: 4 },
-  header: { alignItems: 'center', paddingVertical: 20, gap: 4 },
-  icon: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 4,
+  centeredWrap: { padding: spacing.lg, maxWidth: 600, width: '100%', alignSelf: 'center' },
+  scrollContent: {
+    padding: spacing.lg,
+    paddingBottom: spacing['3xl'],
+    gap: spacing.lg,
+    maxWidth: 600,
+    width: '100%',
+    alignSelf: 'center',
   },
-  name: { fontSize: 18, fontWeight: '600' },
-  metaRow: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-  meta: { fontSize: 13 },
-  section: { paddingHorizontal: 16, paddingVertical: 14, borderTopWidth: StyleSheet.hairlineWidth },
-  primaryRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  label: { fontSize: 12, marginBottom: 6 },
-  value: { fontSize: 15, fontWeight: '500' },
-  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 16 },
-  gridItem: { minWidth: '40%' },
-  notes: { fontSize: 14, lineHeight: 20 },
-  balanceValue: { fontSize: 20, fontWeight: '700' },
-  recordBtn: {
-    height: 40,
-    paddingHorizontal: 16,
-    borderRadius: 8,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  ledgerRow: {
+  headerActions: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
-    justifyContent: 'space-between',
-    gap: 8,
-    paddingVertical: 8,
+    alignItems: 'center',
+    gap: spacing.xs,
+    marginRight: spacing.xs,
   },
-  ledgerLeft: { flex: 1, gap: 2 },
-  ledgerDelete: { padding: 4 },
+  balanceRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+  },
+  balanceText: {
+    flex: 1,
+    gap: 2,
+  },
+  balanceValue: {
+    ...typography.hero,
+  },
+  balanceHint: {
+    ...typography.meta,
+  },
+  emptySection: {
+    padding: spacing.lg,
+  },
+  emptyText: {
+    ...typography.meta,
+  },
 });

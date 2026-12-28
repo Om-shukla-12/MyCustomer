@@ -1,7 +1,9 @@
 import Papa from 'papaparse';
 
-import { normalizePhone } from '@/lib/phone';
 import type { BusinessContactDetail } from '@/lib/businessQueries';
+import { parseCsvWarnings, sanitizeCsvRow } from '@/lib/core/csvUtils';
+import type { ParsedCsvResult } from '@/lib/csv';
+import { normalizePhone } from '@/lib/phone';
 import type { TranslationKey } from '@/lib/translations';
 
 const CSV_COLUMNS = ['Name', 'Category', 'PrimaryNumber', 'Notes', 'AdditionalNumbers'] as const;
@@ -13,13 +15,15 @@ function encodeAdditionalNumbers(numbers: BusinessContactDetail['numbers']): str
 }
 
 export function businessContactsToCsv(contacts: BusinessContactDetail[]): string {
-  const rows: CsvRow[] = contacts.map((c) => ({
-    Name: c.name,
-    Category: c.categoryName,
-    PrimaryNumber: c.primaryNumber,
-    Notes: c.notes ?? '',
-    AdditionalNumbers: encodeAdditionalNumbers(c.numbers),
-  }));
+  const rows: CsvRow[] = contacts.map((c) =>
+    sanitizeCsvRow({
+      Name: c.name,
+      Category: c.categoryName,
+      PrimaryNumber: c.primaryNumber,
+      Notes: c.notes ?? '',
+      AdditionalNumbers: encodeAdditionalNumbers(c.numbers),
+    })
+  );
   return Papa.unparse(rows, { columns: [...CSV_COLUMNS] });
 }
 
@@ -41,16 +45,23 @@ function parseAdditionalNumbers(raw: string): ParsedNumber[] {
     .map((s) => s.trim())
     .filter(Boolean)
     .map((pair) => {
-      const [label, phoneNumber] = pair.split(':');
-      return { label: (label ?? '').trim(), phoneNumber: normalizePhone(phoneNumber ?? '') };
+      const colonIdx = pair.lastIndexOf(':');
+      if (colonIdx === -1) return { label: '', phoneNumber: '' };
+      const label = pair.slice(0, colonIdx).trim();
+      const phoneNumber = normalizePhone(pair.slice(colonIdx + 1));
+      return { label, phoneNumber };
     })
     .filter((n) => n.label && n.phoneNumber.length >= 10);
 }
 
-export function parseBusinessContactsCsv(text: string): ParsedBusinessRow[] {
+export function parseBusinessContactsCsvWithWarnings(text: string): ParsedCsvResult<ParsedBusinessRow> {
   const result = Papa.parse<Partial<CsvRow>>(text, { header: true, skipEmptyLines: true });
+  const warnings = parseCsvWarnings(result.errors);
+  if (warnings.length > 0) {
+    console.warn('Business contacts CSV parse warnings:', warnings);
+  }
 
-  return result.data.map((raw, i) => {
+  const rows = result.data.map((raw, i) => {
     const name = (raw.Name ?? '').trim();
     const categoryName = (raw.Category ?? '').trim();
     const primaryNumber = normalizePhone(raw.PrimaryNumber ?? '');
@@ -70,4 +81,10 @@ export function parseBusinessContactsCsv(text: string): ParsedBusinessRow[] {
       error,
     };
   });
+
+  return { rows, warnings };
+}
+
+export function parseBusinessContactsCsv(text: string): ParsedBusinessRow[] {
+  return parseBusinessContactsCsvWithWarnings(text).rows;
 }

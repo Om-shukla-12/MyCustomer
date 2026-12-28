@@ -1,10 +1,16 @@
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { useState } from 'react';
+import { KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import { Controller, useForm } from 'react-hook-form';
 
 import Colors from '@/constants/Colors';
+import { spacing, tabularNums } from '@/constants/theme';
 import { useColorScheme } from '@/components/useColorScheme';
-import { addProductPayment, todayIsoDate } from '@/lib/salesQueries';
+import { Button, EmptyState, SectionCard, TextField, useToast } from '@/components/ui';
+import { useLanguage } from '@/contexts/LanguageContext';
+import { parsePositiveNumber } from '@/lib/core/validation';
+import { todayDateKey } from '@/lib/date';
+import { addProductPayment } from '@/lib/salesQueries';
 
 type FormValues = {
   amountReceived: string;
@@ -14,85 +20,167 @@ type FormValues = {
 
 export default function ProductPaymentScreen() {
   const c = Colors[useColorScheme()];
+  const { t } = useLanguage();
   const router = useRouter();
+  const { showToast } = useToast();
   const { id } = useLocalSearchParams<{ id: string }>();
   const productId = Number(id);
-  const { control, handleSubmit, formState: { errors } } = useForm<FormValues>({
-    defaultValues: { amountReceived: '', dateReceived: todayIsoDate(), notes: '' },
+  const isValidId = Number.isInteger(productId) && productId > 0;
+
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const {
+    control,
+    handleSubmit,
+    formState: { errors },
+  } = useForm<FormValues>({
+    defaultValues: { amountReceived: '', dateReceived: todayDateKey(), notes: '' },
   });
 
-  const onSubmit = async (values: FormValues) => {
-    await addProductPayment({
-      productId,
-      amountReceived: Number(values.amountReceived),
-      dateReceived: values.dateReceived,
-      notes: values.notes || undefined,
-    });
-    router.back();
+  const handleGoBack = () => {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/sales');
+    }
   };
 
-  return (
-    <ScrollView style={[styles.container, { backgroundColor: c.background }]} contentContainerStyle={styles.content}>
-      <Stack.Screen options={{ title: 'Record payment' }} />
-      <Field label="Amount received" name="amountReceived" control={control} error={errors.amountReceived?.message} required keyboardType="decimal-pad" />
-      <Field label="Date received" name="dateReceived" control={control} error={errors.dateReceived?.message} required />
-      <Field label="Note" name="notes" control={control} error={errors.notes?.message} multiline />
-      <Pressable onPress={handleSubmit(onSubmit)} style={[styles.saveBtn, { backgroundColor: c.accentBg, borderColor: c.accent }]}>
-        <Text style={{ color: c.accent, fontSize: 16, fontWeight: '600' }}>Save payment</Text>
-      </Pressable>
-    </ScrollView>
-  );
-}
+  const onSubmit = async (values: FormValues) => {
+    if (isSubmitting || !isValidId) return;
+    const amount = parsePositiveNumber(values.amountReceived);
+    if (amount === null) {
+      showToast({ message: t('errorEnterAmountPaid'), tone: 'danger' });
+      return;
+    }
 
-function Field({
-  label,
-  name,
-  control,
-  error,
-  required,
-  keyboardType = 'default',
-  multiline,
-}: {
-  label: string;
-  name: keyof FormValues;
-  control: any;
-  error?: string;
-  required?: boolean;
-  keyboardType?: 'default' | 'decimal-pad';
-  multiline?: boolean;
-}) {
-  const c = Colors[useColorScheme()];
+    setIsSubmitting(true);
+    try {
+      await addProductPayment({
+        productId,
+        amountReceived: amount,
+        dateReceived: values.dateReceived.trim() || todayDateKey(),
+        notes: values.notes || undefined,
+      });
+      handleGoBack();
+    } catch (err) {
+      console.warn('Failed to add product payment:', err);
+      showToast({ message: t('saveFailed'), tone: 'danger' });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  if (!isValidId) {
+    return (
+      <View style={[styles.container, { backgroundColor: c.bg }]}>
+        <Stack.Screen options={{ title: t('recordPayment') }} />
+        <EmptyState
+          icon="cube-outline"
+          title={t('noProductsFound')}
+          actionLabel={t('goToHomeScreen')}
+          onAction={handleGoBack}
+        />
+      </View>
+    );
+  }
+
   return (
-    <View style={styles.field}>
-      <Text style={[styles.label, { color: c.textSecondary }]}>{label}</Text>
-      <Controller
-        control={control}
-        name={name}
-        rules={{ required: required ? `Enter ${label.toLowerCase()}` : false }}
-        render={({ field }) => (
-          <TextInput
-            value={field.value}
-            onChangeText={field.onChange}
-            keyboardType={keyboardType}
-            multiline={multiline}
-            placeholder={label}
-            placeholderTextColor={c.textMuted}
-            style={[styles.input, multiline ? styles.notesInput : null, { color: c.text, borderColor: c.border, backgroundColor: c.surface }]}
+    <KeyboardAvoidingView
+      style={[styles.container, { backgroundColor: c.bg }]}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+    >
+      <Stack.Screen options={{ title: t('recordPayment') }} />
+      <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+        <SectionCard padded contentStyle={styles.cardBody}>
+          <Controller
+            control={control}
+            name="amountReceived"
+            rules={{
+              validate: (value) => parsePositiveNumber(value) !== null || t('errorEnterAmountPaid'),
+            }}
+            render={({ field }) => (
+              <TextField
+                label={t('amountReceived')}
+                value={field.value}
+                onChangeText={field.onChange}
+                placeholder={t('amountPaidPlaceholder')}
+                keyboardType="decimal-pad"
+                prefix={<Text style={{ color: c.textMuted }}>₹</Text>}
+                style={tabularNums}
+                error={errors.amountReceived?.message}
+              />
+            )}
           />
-        )}
-      />
-      {error ? <Text style={[styles.error, { color: c.danger }]}>{error}</Text> : null}
-    </View>
+
+          <Controller
+            control={control}
+            name="dateReceived"
+            render={({ field }) => (
+              <View style={styles.sinceRow}>
+                <View style={styles.flexOne}>
+                  <TextField
+                    label={t('dateReceived')}
+                    value={field.value}
+                    onChangeText={field.onChange}
+                    placeholder="YYYY-MM-DD"
+                    style={tabularNums}
+                  />
+                </View>
+                <Button
+                  label={t('today')}
+                  variant="outline"
+                  size="md"
+                  onPress={() => field.onChange(todayDateKey())}
+                />
+              </View>
+            )}
+          />
+
+          <Controller
+            control={control}
+            name="notes"
+            render={({ field }) => (
+              <TextField
+                label={t('notes')}
+                value={field.value}
+                onChangeText={field.onChange}
+                placeholder={t('notesPlaceholder')}
+                multiline
+                numberOfLines={3}
+              />
+            )}
+          />
+        </SectionCard>
+
+        <Button
+          label={t('savePayment')}
+          variant="primary"
+          size="lg"
+          fullWidth
+          loading={isSubmitting}
+          disabled={isSubmitting}
+          onPress={handleSubmit(onSubmit)}
+        />
+      </ScrollView>
+    </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  content: { padding: 16, gap: 16, paddingBottom: 40 },
-  field: { gap: 6 },
-  label: { fontSize: 12 },
-  input: { height: 44, borderWidth: 1, borderRadius: 8, paddingHorizontal: 12, fontSize: 15 },
-  notesInput: { height: 78, textAlignVertical: 'top', paddingTop: 10 },
-  error: { fontSize: 12 },
-  saveBtn: { height: 48, borderRadius: 8, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  content: {
+    padding: spacing.lg,
+    gap: spacing.lg,
+    paddingBottom: spacing['3xl'],
+    maxWidth: 600,
+    width: '100%',
+    alignSelf: 'center',
+  },
+  cardBody: { gap: spacing.lg },
+  flexOne: { flex: 1 },
+  sinceRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: spacing.sm,
+  },
 });
