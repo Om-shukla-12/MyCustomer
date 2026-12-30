@@ -10,6 +10,7 @@ import { Button, EmptyState, SectionCard, TextField, useToast } from '@/componen
 import { useLanguage } from '@/contexts/LanguageContext';
 import { parsePositiveNumber } from '@/lib/core/validation';
 import { todayDateKey } from '@/lib/date';
+import { syncProductFollowUpNotification } from '@/services/followUpNotifications';
 import { addProductPayment } from '@/lib/salesQueries';
 
 type FormValues = {
@@ -61,6 +62,7 @@ export default function ProductPaymentScreen() {
         dateReceived: values.dateReceived.trim() || todayDateKey(),
         notes: values.notes || undefined,
       });
+      await syncProductFollowUpNotification(productId);
       handleGoBack();
     } catch (err) {
       console.warn('Failed to add product payment:', err);

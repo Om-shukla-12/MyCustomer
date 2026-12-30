@@ -1,7 +1,8 @@
 import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useState } from 'react';
 import { AppState, Platform, StyleSheet, Text, useColorScheme as useSystemColorScheme, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { Stack, ThemeProvider as NavigationThemeProvider, usePathname } from 'expo-router';
+import { Stack, ThemeProvider as NavigationThemeProvider, usePathname, useRouter } from 'expo-router';
+import * as Notifications from 'expo-notifications';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
@@ -19,6 +20,12 @@ import { db, initializeDatabase } from '@/db/client';
 import { seedRelationshipTags } from '@/db/seed';
 import migrations from '@/drizzle/migrations';
 import { runEveningAutoBackupIfDue } from '@/services/autoBackup';
+import {
+  configureNotificationHandler,
+  extractProductIdFromNotificationData,
+  isNotificationsSupported,
+  rescheduleAllFollowUpNotifications,
+} from '@/services/followUpNotifications';
 
 export { ErrorBoundary } from 'expo-router';
 
@@ -27,6 +34,7 @@ export const unstable_settings = {
 };
 
 SplashScreen.preventAutoHideAsync().catch(() => {});
+configureNotificationHandler();
 
 function hideSplash() {
   SplashScreen.hideAsync().catch(() => {});
@@ -217,11 +225,39 @@ function RootLayoutNav() {
   const c = Colors[scheme];
   const { t } = useLanguage();
   const pathname = usePathname();
+  const router = useRouter();
   const toast = useOptionalToast();
   const renderHeaderTitle = useCallback(
     (props: { children?: string }) => <AppHeaderTitle {...props} />,
     []
   );
+
+  useEffect(() => {
+    if (!isNotificationsSupported()) return;
+
+    void rescheduleAllFollowUpNotifications();
+
+    const openFromResponse = (response: Notifications.NotificationResponse | null | undefined) => {
+      const productId = extractProductIdFromNotificationData(
+        response?.notification.request.content.data
+      );
+      if (productId) {
+        router.push(`/product/${productId}`);
+      }
+    };
+
+    void Notifications.getLastNotificationResponseAsync()
+      .then((response) => openFromResponse(response))
+      .catch(() => {});
+
+    const subscription = Notifications.addNotificationResponseReceivedListener((response) => {
+      openFromResponse(response);
+    });
+
+    return () => {
+      subscription.remove();
+    };
+  }, [router]);
 
   useEffect(() => {
     let active = true;
@@ -263,6 +299,7 @@ function RootLayoutNav() {
     else if (pathname === '/manage-areas') pageTitle = t('stackTitleManageAreas');
     else if (pathname === '/manage-categories') pageTitle = t('stackTitleManageCategories');
     else if (pathname === '/find-duplicates') pageTitle = t('stackTitleDuplicates');
+    else if (pathname === '/privacy') pageTitle = t('stackTitlePrivacy');
     else if (pathname === '/import') pageTitle = t('stackTitleImportCustomers');
     else if (pathname === '/import-business') pageTitle = t('stackTitleImportBusiness');
     else if (pathname === '/import-lic') pageTitle = t('stackTitleImportLic');
@@ -308,6 +345,7 @@ function RootLayoutNav() {
           <Stack.Screen name="manage-areas" options={{ title: t('stackTitleManageAreas') }} />
           <Stack.Screen name="manage-categories" options={{ title: t('stackTitleManageCategories') }} />
           <Stack.Screen name="find-duplicates" options={{ title: t('stackTitleDuplicates') }} />
+          <Stack.Screen name="privacy" options={{ title: t('stackTitlePrivacy') }} />
           <Stack.Screen name="business/[id]" options={{ title: t('stackTitleBusinessDetail') }} />
           <Stack.Screen
             name="business/form"

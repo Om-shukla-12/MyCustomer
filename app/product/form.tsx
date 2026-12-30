@@ -19,6 +19,8 @@ import {
 import { useLanguage } from '@/contexts/LanguageContext';
 import { parsePositiveNumber } from '@/lib/core/validation';
 import { todayDateKey } from '@/lib/date';
+import { formatReminderHour } from '@/lib/core/followUpSchedule';
+import { syncProductFollowUpNotification } from '@/services/followUpNotifications';
 import { isValidMobile } from '@/lib/phone';
 import { getCustomerById } from '@/lib/queries';
 import {
@@ -264,7 +266,7 @@ export default function ProductFormScreen() {
         return;
       }
 
-      await saveProduct({
+      const savedId = await saveProduct({
         id: existingId,
         productName: values.productName,
         modelNumber: values.modelNumber,
@@ -283,6 +285,23 @@ export default function ProductFormScreen() {
         guarantorVillage: values.guarantorVillage || undefined,
         stockItemId: selectedStockId,
       });
+
+      const followUpDate = values.nextFollowUpDate.trim();
+      const syncResult = await syncProductFollowUpNotification(savedId, {
+        requestPermission: Boolean(followUpDate),
+      });
+      if (syncResult.scheduled) {
+        showToast({
+          message: t('followUpReminderScheduled', {
+            date: followUpDate,
+            time: formatReminderHour(syncResult.triggerDate.getHours()),
+          }),
+          tone: 'success',
+        });
+      } else if (followUpDate && syncResult.reason === 'no-permission') {
+        showToast({ message: t('followUpReminderPermissionPrompt'), tone: 'default' });
+      }
+
       handleGoBack();
     } catch (err) {
       console.warn('Failed to save product:', err);

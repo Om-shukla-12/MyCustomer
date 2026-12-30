@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Privacy Policy — MyCustomers</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f4f2ec;
+      --surface: #ffffff;
+      --border: #dcd8ce;
+      --text: #14161a;
+      --muted: #504f4a;
+      --accent: #15528f;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #121417;
+        --surface: #1c1f24;
+        --border: #30343c;
+        --text: #f1f0eb;
+        --muted: #b4b2a9;
+        --accent: #7cb2eb;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px 16px 48px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.55;
+    }
+    main {
+      max-width: 680px;
+      margin: 0 auto;
+      display: grid;
+      gap: 16px;
+    }
+    h1 { margin: 0; font-size: 26px; }
+    .updated { margin: -8px 0 4px; color: var(--muted); font-size: 13px; }
+    section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    h2 { margin: 0 0 8px; font-size: 16px; }
+    p { margin: 0 0 10px; color: var(--muted); font-size: 15px; }
+    p:last-child { margin-bottom: 0; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13px;
+      color: var(--text);
+    }
+    a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>MyCustomers Privacy Policy</h1>
+    <p class="updated">Last updated: December 29, 2026</p>
+
+    <section>
+      <h2>1. Local-First Data Storage</h2>
+      <p>
+        MyCustomers stores your customer records, areas, business contacts, sales, stock items,
+        LIC policy records, and visit lists locally in a private SQLite database on your own device
+        or browser. MyCustomers does not operate a central server and does not collect, sell, or
+        share your business data with the developer or third parties.
+      </p>
+    </section>
+
+    <section>
+      <h2>2. Google Drive Backup (Optional)</h2>
+      <p>
+        If you choose to connect Google Drive, MyCustomers requests only your basic profile email
+        (to display the connected account) and the non-sensitive <code>drive.appdata</code>
+        permission. Backups are saved exclusively inside your own private, hidden Google Drive app
+        data folder and can only be read or restored by you. MyCustomers cannot view, modify, or
+        delete any other files in your Google Drive.
+      </p>
+      <p>
+        On Android, OAuth tokens are stored securely on your device using encrypted OS storage. On
+        Web, tokens are kept in memory for the active browser session only. You can disconnect
+        Google Drive at any time from Settings, which revokes the token and removes it from the app.
+      </p>
+    </section>
+
+    <section>
+      <h2>3. Contacts Permission (Optional)</h2>
+      <p>
+        On mobile devices, if you enable phone contacts sync in Settings, MyCustomers reads and
+        saves customer entries solely to your device contacts to help avoid duplicates. Contacts are
+        never uploaded to any developer server.
+      </p>
+    </section>
+
+    <section>
+      <h2>4. Data Control &amp; Deletion</h2>
+      <p>
+        You can export your data as CSV, clear local records, disconnect Google Drive, or delete app
+        data directly from Settings or by uninstalling the app. You may also revoke access anytime
+        from your Google Account permissions page.
+      </p>
+    </section>
+
+    <section>
+      <h2>5. Contact</h2>
+      <p>
+        For privacy questions or support, contact the developer at
+        <a href="mailto:omshukal04@gmail.com">omshukal04@gmail.com</a>.
+      </p>
+    </section>
+
+    <p><a href="/">Back to MyCustomers</a></p>
+  </main>
+</body>
+</html>

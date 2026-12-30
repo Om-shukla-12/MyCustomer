@@ -23,7 +23,9 @@
       "allowBackup": false,
       "permissions": [
         "android.permission.READ_CONTACTS",
-        "android.permission.WRITE_CONTACTS"
+        "android.permission.WRITE_CONTACTS",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.RECEIVE_BOOT_COMPLETED"
       ],
       "intentFilters": [
         {
@@ -73,7 +75,14 @@
           "contactsPermission": "Allow $(PRODUCT_NAME) to access your contacts to detect existing entries and save customers to your phone."
         }
       ],
-      "expo-secure-store"
+      "expo-secure-store",
+      [
+        "expo-notifications",
+        {
+          "color": "#15528f",
+          "defaultChannel": "follow-up-reminders"
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true

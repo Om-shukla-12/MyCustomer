@@ -1,0 +1,73 @@
+name: Deploy Web & Optional OTA Update
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      publish_ota:
+        description: 'Also publish EAS OTA update to preview branch (only after new APK with expo-notifications is installed)'
+        required: false
+        default: false
+        type: boolean
+      ota_message:
+        description: 'Message for the OTA update'
+        required: false
+        default: 'Automated update from main'
+        type: string
+
+concurrency:
+  group: deploy-web-and-ota
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Typecheck, Test, Deploy Web (and Optional OTA)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify EXPO_TOKEN secret
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          if [ -z "$EXPO_TOKEN" ]; then
+            echo "::error::Missing EXPO_TOKEN secret. Add it in GitHub -> Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run typecheck and unit tests
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Set up Expo & EAS CLI
+        uses: expo/expo-github-action@v8
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Export static web app
+        run: npx expo export --platform web --output-dir dist
+
+      - name: Deploy web app to EAS Hosting (free)
+        run: eas deploy --prod --export-dir dist --non-interactive
+
+      - name: Publish EAS OTA update (preview branch)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_ota == true }}
+        env:
+          OTA_MESSAGE: ${{ inputs.ota_message }}
+        run: eas update --branch preview --message "$OTA_MESSAGE" --non-interactive

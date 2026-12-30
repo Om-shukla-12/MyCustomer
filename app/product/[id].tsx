@@ -27,6 +27,11 @@ import { db } from '@/db/client';
 import { products, stockItems } from '@/db/schema';
 import { useConfirmDeleteWithUndo } from '@/hooks/useConfirmDeleteWithUndo';
 import { formatDateTimeDisplay, todayDateKey } from '@/lib/date';
+import { formatReminderHour } from '@/lib/core/followUpSchedule';
+import {
+  cancelProductFollowUpNotification,
+  syncProductFollowUpNotification,
+} from '@/services/followUpNotifications';
 import { formatPhoneDisplay, openSmsUrl, openWhatsApp } from '@/lib/phone';
 import {
   deleteProductPayment,
@@ -153,9 +158,13 @@ export default function ProductDetailScreen() {
       okLabel: t('ok'),
       onDelete: async () => {
         await softDeleteProduct(productId);
+        await cancelProductFollowUpNotification(productId);
         setTimeout(() => handleGoBack(), 0);
       },
-      onUndo: () => restoreProductById(productId),
+      onUndo: async () => {
+        await restoreProductById(productId);
+        await syncProductFollowUpNotification(productId);
+      },
       onError: () => {
         showToast({ message: t('actionFailed'), tone: 'danger' });
       },
@@ -172,6 +181,7 @@ export default function ProductDetailScreen() {
       okLabel: t('ok'),
       onDelete: async () => {
         await deleteProductPayment(paymentId);
+        await syncProductFollowUpNotification(productId);
         await loadData(true);
       },
       onError: () => {
@@ -187,6 +197,20 @@ export default function ProductDetailScreen() {
       await rescheduleFollowUp(productId, newFollowUpDate.trim(), newNote.trim() || undefined);
       setNewNote('');
       await loadData(true);
+      const syncResult = await syncProductFollowUpNotification(productId, {
+        requestPermission: Boolean(newFollowUpDate.trim()),
+      });
+      if (syncResult.scheduled) {
+        showToast({
+          message: t('followUpReminderScheduled', {
+            date: newFollowUpDate.trim(),
+            time: formatReminderHour(syncResult.triggerDate.getHours()),
+          }),
+          tone: 'success',
+        });
+      } else if (newFollowUpDate.trim() && syncResult.reason === 'no-permission') {
+        showToast({ message: t('followUpReminderPermissionPrompt'), tone: 'default' });
+      }
     } catch (err) {
       console.warn('Failed to reschedule follow-up:', err);
       showToast({ message: t('saveFailed'), tone: 'danger' });

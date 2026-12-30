@@ -1,0 +1,121 @@
+name: Build & Release Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag (leave blank to auto-generate, e.g. v1.0.0-b12)'
+        required: false
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-apk
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build EAS Preview APK & Publish GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify EXPO_TOKEN secret
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          if [ -z "$EXPO_TOKEN" ]; then
+            echo "::error::Missing EXPO_TOKEN secret. Add it in GitHub -> Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run typecheck and unit tests
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Set up Expo & EAS CLI
+        uses: expo/expo-github-action@v8
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Build Android APK via EAS (preview profile)
+        run: |
+          eas build --platform android --profile preview --non-interactive --wait --json > eas-build.json
+
+      - name: Download built APK
+        run: |
+          APK_URL=$(node -e "
+            const raw = JSON.parse(require('fs').readFileSync('eas-build.json', 'utf8'));
+            const build = Array.isArray(raw) ? raw[0] : raw;
+            const url = build?.artifacts?.applicationArchiveUrl || build?.artifacts?.buildUrl || '';
+            if (!url.startsWith('https://')) {
+              console.error('Could not find HTTPS APK URL in EAS output:', JSON.stringify(build?.artifacts || build));
+              process.exit(1);
+            }
+            console.log(url);
+          ")
+          echo "Downloading APK from: $APK_URL"
+          curl -fSL --retry 3 --retry-delay 5 "$APK_URL" -o MyCustomers.apk
+          ls -lh MyCustomers.apk
+          FILE_SIZE=$(wc -c < MyCustomers.apk)
+          if [ "$FILE_SIZE" -lt 1048576 ]; then
+            echo "::error::Downloaded APK is unexpectedly small (${FILE_SIZE} bytes)."
+            exit 1
+          fi
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          APP_VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('app.json','utf8')).expo.version)")
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.release_tag }}" ]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="v${APP_VERSION}-b${GITHUB_RUN_NUMBER}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$APP_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release with MyCustomers.apk
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          {
+            echo "Automated Android APK release for **MyCustomers ${APP_VERSION}** (\`${TAG}\`)."
+            echo ""
+            echo "- **Direct download (always latest):** https://github.com/${{ github.repository }}/releases/latest/download/MyCustomers.apk"
+            echo "- **Download page & interactive demo:** https://mycustomers.expo.app/download.html"
+            echo "- **Web app:** https://mycustomers.expo.app"
+            echo ""
+            echo "> Updating an existing installation? Install \`MyCustomers.apk\` directly over the old app — no need to uninstall first."
+          } > release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" MyCustomers.apk --clobber
+          else
+            gh release create "$TAG" MyCustomers.apk \
+              --title "MyCustomers ${TAG}" \
+              --notes-file release-notes.md \
+              --latest
+          fi

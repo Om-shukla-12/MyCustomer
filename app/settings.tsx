@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Switch,
   Text,
@@ -28,6 +30,7 @@ import {
   useOptionalToast,
 } from '@/components/ui';
 import { useColorScheme } from '@/components/useColorScheme';
+import { ANDROID_APK_URL, DOWNLOAD_PAGE_URL } from '@/constants/appLinks';
 import Colors from '@/constants/Colors';
 import { spacing, typography } from '@/constants/theme';
 import { useBusinessName } from '@/contexts/BusinessNameContext';
@@ -64,14 +67,25 @@ import {
 } from '@/lib/queries';
 import { getActiveProductCount, getActiveStockCount } from '@/lib/salesQueries';
 import { getSetting, setSetting } from '@/lib/settings';
+import { EVENING_HOUR_OPTIONS, formatEveningHour, formatEveningHourShort, normalizeAutoBackupHour, type EveningBackupHour } from '@/lib/core/autoBackupSchedule';
 import {
-  EVENING_HOUR_OPTIONS,
-  formatEveningHour,
-  formatEveningHourShort,
-  normalizeAutoBackupHour,
-  type EveningBackupHour,
-} from '@/lib/core/autoBackupSchedule';
+  FOLLOW_UP_HOUR_OPTIONS,
+  formatReminderHour,
+  formatReminderHourShort,
+  normalizeFollowUpHour,
+  type FollowUpReminderHour,
+} from '@/lib/core/followUpSchedule';
 import { getAutoBackupConfig, setAutoBackupEnabled, setAutoBackupHour } from '@/services/autoBackup';
+import {
+  getFollowUpNotificationConfig,
+  hasFollowUpNotificationPermission,
+  isNotificationsSupported,
+  requestFollowUpNotificationPermission,
+  rescheduleAllFollowUpNotifications,
+  sendTestFollowUpNotification,
+  setFollowUpNotificationHour,
+  setFollowUpNotificationsEnabled,
+} from '@/services/followUpNotifications';
 import {
   DRIVE_SCOPES,
   GOOGLE_DISCOVERY,
@@ -109,6 +123,11 @@ type SettingsOverview = {
     enabled: boolean;
     hour: EveningBackupHour;
   };
+  followUpNotifications: {
+    enabled: boolean;
+    hour: FollowUpReminderHour;
+    permissionGranted: boolean;
+  };
 };
 
 const INITIAL_OVERVIEW: SettingsOverview = {
@@ -132,6 +151,11 @@ const INITIAL_OVERVIEW: SettingsOverview = {
   autoBackup: {
     enabled: false,
     hour: 19,
+  },
+  followUpNotifications: {
+    enabled: true,
+    hour: 10,
+    permissionGranted: false,
   },
 };
 
@@ -270,6 +294,8 @@ export default function SettingsScreen() {
       stockCount,
       driveMeta,
       autoBackupCfg,
+      followUpCfg,
+      followUpPermission,
     ] = await Promise.all([
       getSetting(USE_DEVICE_CONTACTS_KEY),
       getLastCustomerUpdateTimestamp(),
@@ -284,6 +310,8 @@ export default function SettingsScreen() {
       getActiveStockCount(),
       getGoogleDriveMetadata(),
       getAutoBackupConfig(),
+      getFollowUpNotificationConfig(),
+      hasFollowUpNotificationPermission(),
     ]);
 
     const latest =
@@ -309,6 +337,11 @@ export default function SettingsScreen() {
       autoBackup: {
         enabled: autoBackupCfg.enabled,
         hour: autoBackupCfg.hour,
+      },
+      followUpNotifications: {
+        enabled: followUpCfg.enabled,
+        hour: followUpCfg.hour,
+        permissionGranted: followUpPermission,
       },
     };
   }, []);
@@ -448,6 +481,61 @@ export default function SettingsScreen() {
     } catch (err) {
       const msg = err instanceof Error && err.message ? err.message : t('actionFailed');
       notify(t('googleDriveAutoBackupTitle'), msg, 'danger');
+    }
+  };
+
+  const handleToggleFollowUpNotifications = async (value: boolean) => {
+    try {
+      if (value && isNotificationsSupported()) {
+        const granted = await requestFollowUpNotificationPermission();
+        if (!granted) {
+          notify(
+            t('followUpNotificationsSection'),
+            t('followUpNotificationsPermissionDenied'),
+            'danger'
+          );
+          await reloadOverview();
+          return;
+        }
+      }
+      await setFollowUpNotificationsEnabled(value);
+      await rescheduleAllFollowUpNotifications();
+      await reloadOverview();
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : t('actionFailed');
+      notify(t('followUpNotificationsSection'), msg, 'danger');
+    }
+  };
+
+  const handleChangeFollowUpHour = async (hour: FollowUpReminderHour) => {
+    try {
+      await setFollowUpNotificationHour(hour);
+      await rescheduleAllFollowUpNotifications();
+      await reloadOverview();
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : t('actionFailed');
+      notify(t('followUpNotificationsSection'), msg, 'danger');
+    }
+  };
+
+  const handleSendTestNotification = async () => {
+    try {
+      const sent = await sendTestFollowUpNotification();
+      if (!sent) {
+        notify(
+          t('followUpNotificationsSection'),
+          isNotificationsSupported()
+            ? t('followUpNotificationsPermissionDenied')
+            : t('followUpNotificationsWebHint'),
+          isNotificationsSupported() ? 'danger' : 'default'
+        );
+        return;
+      }
+      await reloadOverview();
+      notify(t('followUpNotificationsSection'), t('followUpNotificationsTestSent'), 'success');
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : t('actionFailed');
+      notify(t('followUpNotificationsSection'), msg, 'danger');
     }
   };
 
@@ -701,6 +789,35 @@ export default function SettingsScreen() {
     );
   };
 
+  const handleOpenApkDownload = async () => {
+    try {
+      const supported = await Linking.canOpenURL(ANDROID_APK_URL);
+      if (!supported) {
+        notify(t('downloadLatestApk'), t('downloadOpenFailed'), 'danger');
+        return;
+      }
+      await Linking.openURL(ANDROID_APK_URL);
+    } catch {
+      notify(t('downloadLatestApk'), t('downloadOpenFailed'), 'danger');
+    }
+  };
+
+  const handleShareDownloadLink = async () => {
+    try {
+      if (Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(DOWNLOAD_PAGE_URL);
+        notify(t('shareDownloadLink'), t('downloadLinkCopied'), 'success');
+        return;
+      }
+      await Share.share({
+        message: t('shareDownloadMessage', { url: DOWNLOAD_PAGE_URL }),
+        url: DOWNLOAD_PAGE_URL,
+      });
+    } catch {
+      notify(t('shareDownloadLink'), t('actionFailed'), 'danger');
+    }
+  };
+
   const handleCheckForUpdates = async () => {
     if (!Updates.isEnabled) {
       notify(t('checkForUpdates'), t('updatesUnavailableDev'), 'default');
@@ -804,6 +921,55 @@ export default function SettingsScreen() {
           <Text style={[styles.hintText, { color: c.textMuted }]}>
             {t('useDeviceContactsHint')}
           </Text>
+        </SectionCard>
+
+        <SectionCard title={t('followUpNotificationsSection')} padded contentStyle={styles.cardPadded}>
+          <View style={styles.switchRow}>
+            <View style={styles.actionRowGroup}>
+              <Ionicons name="notifications-outline" size={18} color={c.text} />
+              <Text style={[styles.actionLabel, { color: c.text }]}>
+                {t('followUpNotificationsToggle')}
+              </Text>
+            </View>
+            <Switch
+              value={overview.followUpNotifications.enabled}
+              onValueChange={(value) => void handleToggleFollowUpNotifications(value)}
+              accessibilityLabel={t('followUpNotificationsToggle')}
+              trackColor={{ true: c.accent }}
+            />
+          </View>
+          {overview.followUpNotifications.enabled ? (
+            <View style={styles.autoBackupSchedule}>
+              <Text style={[styles.hintText, { color: c.textSecondary }]}>
+                {t('followUpNotificationsTimeLabel')}
+              </Text>
+              <SegmentedControl
+                options={FOLLOW_UP_HOUR_OPTIONS.map((hour) => ({
+                  value: String(hour),
+                  label: formatReminderHourShort(hour),
+                }))}
+                value={String(overview.followUpNotifications.hour)}
+                onChange={(val) => void handleChangeFollowUpHour(normalizeFollowUpHour(val))}
+                accessibilityLabel={t('followUpNotificationsTimeLabel')}
+              />
+            </View>
+          ) : null}
+          <Text style={[styles.hintText, { color: c.textMuted }]}>
+            {isNotificationsSupported()
+              ? t('followUpNotificationsHint', {
+                  time: formatReminderHour(overview.followUpNotifications.hour),
+                })
+              : t('followUpNotificationsWebHint')}
+          </Text>
+          {isNotificationsSupported() ? (
+            <Button
+              label={t('followUpNotificationsTestButton')}
+              icon="notifications-outline"
+              variant="secondary"
+              size="sm"
+              onPress={() => void handleSendTestNotification()}
+            />
+          ) : null}
         </SectionCard>
 
         <SectionCard title={t('language')} padded>
@@ -1077,6 +1243,18 @@ export default function SettingsScreen() {
           <InfoRow label={t('tabLic')} value={overview.counts.lic} tabular />
           <InfoRow label={t('tabSales')} value={overview.counts.products} tabular />
           <InfoRow label={t('tabStock')} value={overview.counts.stock} tabular />
+          <SettingsRowButton
+            icon="download-outline"
+            label={t('downloadLatestApk')}
+            chevron
+            onPress={() => void handleOpenApkDownload()}
+          />
+          <SettingsRowButton
+            icon="share-social-outline"
+            label={t('shareDownloadLink')}
+            chevron
+            onPress={() => void handleShareDownloadLink()}
+          />
           <SettingsRowButton
             icon="refresh-outline"
             label={checkingUpdate ? t('checkingForUpdates') : t('checkForUpdates')}
