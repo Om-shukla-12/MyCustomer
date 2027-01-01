@@ -44,9 +44,10 @@ export async function exportAndShareCsv(
   } finally {
     if (shared) {
       // Allow receiving apps on Android/iOS time to read the shared content URI before removal.
-      const timer = setTimeout(() => safeDeleteFile(file), CACHE_CLEANUP_DELAY_MS);
-      if (typeof timer === 'object' && 'unref' in timer && typeof timer.unref === 'function') {
-        timer.unref();
+      const timer: unknown = setTimeout(() => safeDeleteFile(file), CACHE_CLEANUP_DELAY_MS);
+      if (timer && typeof timer === 'object' && 'unref' in timer) {
+        const { unref } = timer as { unref?: () => void };
+        if (typeof unref === 'function') unref.call(timer);
       }
     } else {
       safeDeleteFile(file);
