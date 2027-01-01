@@ -288,7 +288,11 @@ function RootLayoutNav() {
     document.body.style.backgroundColor = c.bg;
 
     let pageTitle = '';
-    if (pathname === '/areas' || pathname === '/') pageTitle = t('tabAreas');
+    if (pathname === '/') {
+      document.title = 'MyCustomers — Offline Customer, Sales, Stock & LIC App';
+      return;
+    }
+    if (pathname === '/areas') pageTitle = t('tabAreas');
     else if (pathname === '/today') pageTitle = t('tabToday');
     else if (pathname === '/business') pageTitle = t('tabBusiness');
     else if (pathname === '/sales') pageTitle = t('tabSales');
@@ -332,6 +336,7 @@ function RootLayoutNav() {
             contentStyle: { backgroundColor: c.bg },
           }}
         >
+          <Stack.Screen name="index" options={{ headerShown: false }} />
           <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
           <Stack.Screen name="customer/[id]" options={{ title: t('stackTitleCustomerDetail') }} />
           <Stack.Screen

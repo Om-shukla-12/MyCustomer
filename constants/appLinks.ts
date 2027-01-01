@@ -1,5 +1,5 @@
 export const WEB_APP_URL = 'https://mycustomers.expo.app';
-export const DOWNLOAD_PAGE_URL = 'https://mycustomers.expo.app/download.html';
+export const DOWNLOAD_PAGE_URL = 'https://mycustomers.expo.app';
 export const PRIVACY_POLICY_URL = 'https://mycustomers.expo.app/privacy.html';
 
 // Latest finished EAS Android APK build (preview profile, com.om12042005.MyCustomers).
